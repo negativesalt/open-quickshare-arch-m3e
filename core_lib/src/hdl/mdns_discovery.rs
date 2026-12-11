@@ -33,6 +33,8 @@ pub struct MDnsDiscovery {
 impl MDnsDiscovery {
     pub fn new(sender: broadcast::Sender<EndpointInfo>) -> Result<Self, anyhow::Error> {
         let daemon = ServiceDaemon::new()?;
+        daemon.disable_interface("CloudflareWARP")?;
+        daemon.disable_interface("lo")?;
 
         Ok(Self { daemon, sender })
     }
@@ -59,20 +61,7 @@ impl MDnsDiscovery {
                                 ServiceEvent::ServiceResolved(info) => {
                                     let port = info.get_port();
 
-                                    let ip_hash = info.get_addresses_v4();
-                                    if ip_hash.is_empty() {
-                                        continue;
-                                    }
-
-                                    let ip = match ip_hash.iter().next() {
-                                        Some(i) => i,
-                                        None => continue,
-                                    };
-
-                                    // Check that the IP is not a "self IP"
-                                    if !is_not_self_ip(ip) {
-                                        continue;
-                                    }
+                                    let ips = info.get_addresses_v4();
 
                                     // Decode the "n" text properties
                                     let n = match info.get_property("n") {
@@ -86,9 +75,23 @@ impl MDnsDiscovery {
                                         Err(_) => continue
                                     };
 
-                                    let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if TcpStream::connect(&ip_port).await.is_ok() {
+                                    // An announcement can carry addresses from multiple
+                                    // interfaces. Try the ones on our LAN first and avoid
+                                    // blocking discovery on a stale address for seconds.
+                                    let mut candidates: Vec<_> = ips.into_iter().copied()
+                                        .filter(is_not_self_ip)
+                                        .collect();
+                                    candidates.sort_by_key(|ip| !crate::utils::same_subnet(ip.octets()));
+                                    for ip in candidates {
+                                        let ip_port = format!("{ip}:{port}");
+                                        let probe = tokio::time::timeout(
+                                            std::time::Duration::from_millis(500),
+                                            TcpStream::connect((ip, port)),
+                                        ).await;
+                                        if !matches!(probe, Ok(Ok(_))) {
+                                            continue;
+                                        }
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
                                             id: ip_port,
@@ -103,6 +106,7 @@ impl MDnsDiscovery {
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
                                         cache.insert(fullname.clone(), ei.clone());
                                         let _ = self.sender.send(ei);
+                                        break;
                                     }
                                 }
                                 ServiceEvent::ServiceRemoved(_, fullname) => {
@@ -123,12 +127,17 @@ impl MDnsDiscovery {
                                 _ => {}
                             }
                         },
-                        Err(err) => error!("MDnsDiscovery: error: {}", err),
+                        Err(err) => {
+                            debug!("MDnsDiscovery: browse stream closed: {err}");
+                            break;
+                        },
                     }
                 }
             }
         }
 
+        let _ = self.daemon.stop_browse(service_type);
+        let _ = self.daemon.shutdown();
         Ok(())
     }
 }

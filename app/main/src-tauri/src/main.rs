@@ -90,7 +90,7 @@ async fn run() -> Result<(), anyhow::Error> {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(tauri::generate_handler![scheme::get_wallpaper_scheme, 
             cmds::change_download_path,
             cmds::change_visibility,
             cmds::copy_text,
@@ -268,6 +268,7 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<'_, AppState> = capp_handle.state();
         let mut receiver = state.message_sender.subscribe();
+        let mut consent_notified = std::collections::HashSet::<String>::new();
 
         loop {
             let rinfo = receiver.recv().await;
@@ -279,7 +280,29 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                     {
                         let name = FrontChannelMessage::lib_source_name(&info)
                             .unwrap_or_else(|| "Unknown".to_string());
+                        // Act once per incoming session. Keep the existing exact-name
+                        // trust policy, but do not depend on a focused/mounted webview.
+                        if !consent_notified.insert(info.id.clone()) {
+                            continue;
+                        }
+                        if name != "Unknown" && store::is_trusted_name(&capp_handle, &name) {
+                            let command = ChannelMessage {
+                                id: info.id.clone(),
+                                msg: rqs_lib::channel::Message::Lib {
+                                    action: rqs_lib::channel::TransferAction::ConsentAccept,
+                                },
+                            };
+                            if state.message_sender.send(command).is_ok() {
+                                info!("Auto-accepted existing trusted device: {name}");
+                                continue;
+                            }
+                        }
                         send_request_notification(name, info.id.clone(), &capp_handle);
+                    } else if matches!(
+                        FrontChannelMessage::lib_state(&info),
+                        Some(TransferState::Finished | TransferState::Rejected | TransferState::Cancelled | TransferState::Disconnected)
+                    ) {
+                        consent_notified.remove(&info.id);
                     }
                     rs2js_channelmessage(info, &capp_handle);
                 }
@@ -407,3 +430,5 @@ fn kill_app(app_handle: &AppHandle) {
 
     app_handle.exit(-1);
 }
+
+mod scheme;

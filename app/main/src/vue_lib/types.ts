@@ -1,3 +1,4 @@
+import type { TransferFile } from '@martichou/core_lib/bindings/TransferMetadata';
 import { State } from '@martichou/core_lib/bindings/State';
 import { DeviceType } from '@martichou/core_lib/bindings/DeviceType';
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
@@ -19,11 +20,13 @@ export interface DisplayedItem {
 	state?: State,
 	pin_code?: string,
 	files?: string[],
+	file_states?: TransferFile[],
 	text_description?: string,
 	text_payload?: string,
 	text_type?: string,
 	destination?: string,
 	saved_paths?: string[],
+	skipped_empty_files?: number,
 	total_bytes?: number,
 	ack_bytes?: number,
 }
@@ -48,6 +51,7 @@ export const visibilityKey = "visibility";
 export const downloadPathKey = "download_path";
 export const deviceNameKey = "device_name";
 export const trustedKey = "trusted_devices";
+export const terminalStates: State[] = ['Finished', 'Cancelled', 'Rejected', 'Disconnected'];
 export const stateToDisplay: Array<Partial<State>> = ["SentUkeyClientInit", "ReceivedPairedKeyResult", "WaitingForUserConsent", "ReceivingFiles", "Disconnected",
 	"Finished", "SentIntroduction", "SendingFiles", "Cancelled", "Rejected"]
 

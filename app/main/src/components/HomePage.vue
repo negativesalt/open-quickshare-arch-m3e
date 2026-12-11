@@ -1,198 +1,60 @@
 <template>
-	<div class="flex flex-col w-full h-full bg-green-50 dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 max-w-full max-h-full overflow-hidden">
+	<div class="share-shell">
 		<ToastNotification />
 		<SettingsModal :vm="vm" @close="settingsOpen = false" />
-
 		<Heading :vm="vm" :open-url="openUrl" @open-settings="settingsOpen = true" />
 
-		<div class="flex-1 flex flex-row">
-			<SideMenu :vm="vm" @invert-visibility="invertVisibility(vm)" @clear-sending="clearSending(vm)" />
+		<div class="share-layout">
+			<SideMenu :vm="vm" @choose-files="chooseFiles" @remove-file="removeSelectedFile" @invert-visibility="invertVisibility(vm)" @clear-sending="clearSending(vm)" />
 
-			<div class="flex-1 flex flex-col bg-white dark:bg-neutral-800 w-full max-w-full min-w-0 min-h-full rounded-tl-[3rem] p-6 md:p-12 h-1 overflow-y-scroll">
-				<ContentStatus :vm="vm" @outbound-payload="(el: OutboundPayload) => outboundPayload = el" @discovery-running="discoveryRunning = true;" />
+			<main class="share-main no-scrollbar" aria-label="Devices and transfers">
+				<section v-if="activeTransfers.length" class="share-section" aria-label="Active transfers">
+					<div class="section-heading"><h2>Transfers</h2></div>
+					<TransferCard
+						v-for="item in activeTransfers" :key="item.id"
+						v-model:trust-device="alwaysAccept[item.id]"
+						:item="item" :speed="rates[item.id]?.speed" :can-retry="canRetry(item)"
+						:handshake-drop="handshakeDrops.has(item.id)" :accepting="consentSent.has(item.id)"
+						@accept="acceptTransfer(item)" @decline="sendCmd(vm, item.id, 'RejectTransfer')" @cancel="sendCmd(vm, item.id, 'CancelTransfer')" @cancel-file="cancelFile(item.id, $event)"
+						@retry="retrySend(item)" @clear="removeRequest(vm, item.id)" @open="openUrl" @copy="writeToClipboard" />
+				</section>
 
-				<div
-					v-for="item in displayedItems" :key="item.id" class="w-full rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-green-100 dark:bg-neutral-700"
-					:class="{'cursor-pointer': item.endpoint}" @click="item.endpoint && sendInfo(vm, item.id)">
-					<!-- Loader and image of the device type & pin_code -->
-					<ItemSide :item="item" />
-
-					<!-- Content and state of the transfer -->
-					<div class="flex-1 flex flex-col text-sm min-w-0" :class="{'justify-center': item.state === undefined}">
-						<h4 class="text-base font-medium">
-							{{ item.name }}
-						</h4>
-
-						<p v-if="item.connecting && !item.state" class="mt-1 text-sm opacity-60">
-							Connecting…
-						</p>
-
-						<div v-if="item.state === 'WaitingForUserConsent'" class="flex-1 flex flex-col justify-between">
-							<p class="mt-4">
-								Wants to share {{ item.files?.join(', ') ?? item.text_description ?? 'some file(s).' }}
-							</p>
-							<label class="flex items-center gap-2 mt-2 text-xs opacity-70 cursor-pointer select-none" @click.stop>
-								<input v-model="alwaysAccept[item.id]" type="checkbox" class="accent-green-500">
-								Always accept from this device
-							</label>
-							<div class="flex flex-row justify-end gap-4 mt-1">
-								<p
-									@click.stop="acceptTransfer(item)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Accept
-								</p>
-								<p
-									@click.stop="sendCmd(vm, item.id, 'RejectTransfer')" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Decline
-								</p>
-							</div>
-						</div>
-
-						<div v-else-if="['SentIntroduction', 'SendingFiles', 'ReceivingFiles'].includes(item.state ?? 'Initial')">
-							<p class="mt-2" v-if="['SentIntroduction', 'SendingFiles'].includes(item.state ?? 'Initial')">
-								Sending...
-							</p>
-							<p class="mt-2" v-else>
-								Receiving...
-							</p>
-							<p v-for="f in item.files ?? []" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
-								{{ f }}
-							</p>
-							<p v-if="item.total_bytes" class="text-xs opacity-60 mt-1">
-								{{ fmtBytes(item.ack_bytes ?? 0) }} of {{ fmtBytes(item.total_bytes) }}<span
-									v-if="rates[item.id] && rates[item.id].speed > 1024"> · {{ fmtBytes(rates[item.id].speed) }}/s · {{
-									Math.max(1, Math.round((item.total_bytes - (item.ack_bytes ?? 0)) / rates[item.id].speed)) }}s left</span>
-							</p>
-							<div class="flex flex-row justify-end gap-4 mt-1">
-								<p
-									@click.stop="sendCmd(vm, item.id, 'CancelTransfer')" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Cancel
-								</p>
-							</div>
-						</div>
-
-						<div v-else-if="item.state === 'Finished'">
-							<p class="mt-2">
-								{{ item.outbound ? 'Sent' : 'Received' }} <span v-if="item.text_type">text</span>
-							</p>
-
-							<!-- If files -->
-							<p v-for="f in item.files ?? []" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
-								{{ f }}
-							</p>
-							<p v-if="item.files && !item.outbound && item.destination" class="mt-2 overflow-hidden whitespace-nowrap text-ellipsis">
-								Saved to {{ item.destination }}
-							</p>
-
-							<!-- If text: a URL becomes a real hyperlink -->
-							<p v-if="item.text_type === 'Url' && item.text_payload" class="overflow-hidden whitespace-nowrap text-ellipsis">
-								<a
-									class="underline text-green-700 dark:text-green-400 cursor-pointer"
-									@click.stop="openUrl(item.text_payload!)">{{ item.text_payload }}</a>
-							</p>
-							<p v-else-if="item.text_type" class="!select-text cursor-text overflow-hidden whitespace-nowrap text-ellipsis">
-								{{ item.text_payload }}
-							</p>
-
-							<div class="flex flex-row justify-end gap-4 mt-1">
-								<p
-									v-if="item.text_type === 'Url' && item.text_payload"
-									@click.stop="openUrl(item.text_payload!)"
-									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Open
-								</p>
-								<p
-									v-if="item.saved_paths?.length === 1"
-									@click.stop="openUrl(item.saved_paths![0])"
-									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Open
-								</p>
-								<p
-									v-if="item.files && item.destination"
-									@click.stop="openUrl(item.destination!)"
-									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Open folder
-								</p>
-								<p
-									v-if="item.text_type && item.text_payload" @click.stop="writeToClipboard(item.text_payload)"
-									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Copy
-								</p>
-								<p
-									@click.stop="removeRequest(vm, item.id)"
-									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
-							</div>
-						</div>
-
-						<div v-else-if="item.state === 'Cancelled'">
-							<p class="mt-2">
-								Transfer cancelled
-							</p>
-							<div class="flex flex-row justify-end gap-4 mt-1">
-								<p
-									v-if="canRetry(item)" @click.stop="retrySend(item)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Retry
-								</p>
-								<p
-									@click.stop="removeRequest(vm, item.id)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
-							</div>
-						</div>
-
-						<div v-else-if="item.state === 'Rejected'">
-							<p class="mt-2">
-								Transfer declined
-							</p>
-							<p class="text-xs text-gray-500 dark:text-neutral-400 mt-1">
-								The other device declined — or its accept prompt timed out
-								(Windows expires it after about a minute). Retry and accept promptly.
-							</p>
-							<div class="flex flex-row justify-end gap-4 mt-1">
-								<p
-									v-if="canRetry(item)" @click.stop="retrySend(item)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Retry
-								</p>
-								<p
-									@click.stop="removeRequest(vm, item.id)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
-							</div>
-						</div>
-
-						<div v-else-if="item.state === 'Disconnected'">
-							<p class="mt-2">
-								{{ handshakeDrops.has(item.id) ? 'The phone dropped the connection mid-handshake' : 'Unexpected disconnection' }}
-							</p>
-							<p v-if="handshakeDrops.has(item.id)" class="text-xs text-gray-500 dark:text-neutral-400 mt-1">
-								Its Wi-Fi radio is likely busy scanning for networks, which slows Bluetooth
-								down until the phone gives up. Connect the phone to Wi-Fi (ideally the same
-								network), or leave it on the receive screen for a minute, then retry.
-							</p>
-							<div class="flex flex-row justify-end gap-4 mt-1">
-								<p
-									v-if="canRetry(item)" @click.stop="retrySend(item)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Retry
-								</p>
-								<p
-									@click.stop="removeRequest(vm, item.id)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
-							</div>
+				<section v-if="outboundPayload && !sendingOutbound" class="share-section" aria-label="Nearby devices">
+					<div class="section-heading">
+						<div>
+							<h2>Nearby devices</h2>
+							<p v-if="devices.length">Choose where to send your files.</p>
 						</div>
 					</div>
-				</div>
-			</div>
+					<div v-if="devices.length" class="device-list">
+						<button
+							v-for="item in devices" :key="item.id" type="button" class="share-card device-card"
+							:disabled="!!connectingId"
+							@click="sendTo(item.id)">
+							<ItemSide :item="item" />
+							<span class="device-name">
+								<strong class="truncate" :title="item.name">{{ item.name }}</strong>
+								<span>{{ item.connecting ? 'Connecting…' : item.deviceType === 'Unknown' ? 'Nearby device' : item.deviceType }}</span>
+							</span>
+							<span v-if="!item.connecting" class="device-send" aria-hidden="true">
+								<svg width="19" height="19" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
+							</span>
+						</button>
+					</div>
+					<ContentStatus v-else :searching="true" :hidden="false" />
+				</section>
+
+				<ContentStatus v-else-if="!activeTransfers.length && !pastTransfers.length" :searching="false" :hidden="visibility === 'Invisible'" />
+
+				<section v-if="pastTransfers.length" class="share-section" aria-label="Recent transfers">
+					<div class="section-heading"><h2>Recent transfers</h2></div>
+					<TransferCard
+						v-for="item in pastTransfers" :key="item.id"
+						:item="item" :can-retry="canRetry(item)"
+						:handshake-drop="handshakeDrops.has(item.id)" :accepting="false"
+						@retry="retrySend(item)" @clear="removeRequest(vm, item.id)" @open="openUrl" @copy="writeToClipboard" />
+				</section>
+			</main>
 		</div>
 	</div>
 </template>
@@ -212,14 +74,16 @@ import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
 import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
+import type { OutboundAttempt } from '../vue_lib/helper/ParamsHelper';
 
-import { ToastNotification, ToDelete, stateToDisplay, autostartKey, numberToVisibility, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
+import { ToastNotification, ToDelete, autostartKey, numberToVisibility, terminalStates, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
 
 import SettingsModal from '../composables/SettingsModal.vue';
 import Heading from '../composables/Heading.vue';
 import SideMenu from '../composables/SideMenu.vue';
 import ContentStatus from '../composables/ContentStatus.vue';
 import ItemSide from '../composables/ItemSide.vue';
+import TransferCard from '../composables/TransferCard.vue';
 
 export default {
 	name: "HomePage",
@@ -230,7 +94,8 @@ export default {
 		Heading,
 		SideMenu,
 		ContentStatus,
-		ItemSide
+		ItemSide,
+		TransferCard,
 	},
 
 	async setup() {
@@ -240,7 +105,6 @@ export default {
 		const dialogOpen = tauriDialog;
 
 		return {
-			stateToDisplay,
 			store,
 			toastStore,
 			invoke,
@@ -264,8 +128,10 @@ export default {
 			toDelete: ref<ToDelete[]>([]),
 			handshakeDrops: new Set<string>(),
 			alwaysAccept: {} as Record<string, boolean>,
+			consentSent: new Set<string>(),
 			rates: {} as Record<string, { t: number; bytes: number; speed: number }>,
 			outboundPayload: ref<OutboundPayload | undefined>(),
+			outboundAttempts: new Map<string, OutboundAttempt>(),
 
 			// eslint-disable-next-line no-undef
 			unlisten: Array<UnlistenFn>(),
@@ -330,16 +196,10 @@ export default {
 					const idx = this.requests.findIndex((el) => el.id === cm.id);
 
 					if (cm.state === "Disconnected") {
-						// A drop before SendingFiles on an outbound BLE transfer is the
-						// phone abandoning the handshake — typically because its
-						// unassociated Wi-Fi radio is scanning and starving Bluetooth
-						// (it never even shows a consent prompt). Tag it so the card
-						// can explain instead of shrugging "unexpected". A non-BLE id
-						// is a network endpoint; its failures are reachability, not
-						// handshake, so it gets no such tag.
+						// A disconnect after the offer and before payload transfer can
+						// happen over either transport.
 						const prevState = idx !== -1 ? this.requests.at(idx)?.state : undefined;
-						if (cm.rtype === 'Outbound' && cm.id.startsWith('ble://')
-							&& prevState !== 'SendingFiles' && prevState !== 'Finished') {
+						if (cm.rtype === 'Outbound' && prevState === 'SentIntroduction') {
 							this.handshakeDrops.add(cm.id);
 						}
 						// A Wi-Fi endpoint that failed to connect is a stale mDNS
@@ -366,17 +226,11 @@ export default {
 							const inst = (ack - r.bytes) / ((now - r.t) / 1000);
 							this.rates[cm.id] = { t: now, bytes: ack, speed: r.speed > 0 ? r.speed * 0.7 + inst * 0.3 : inst };
 						}
-					} else if (['Finished', 'Cancelled', 'Rejected'].includes(cm.state ?? '')) {
-						delete this.rates[cm.id];
 					}
-
-					// Auto-accept transfers from trusted devices.
-					if (cm.state === 'WaitingForUserConsent') {
-						const from = cm.meta?.source?.name;
-						if (from && (await utils.getTrusted(this.vm)).includes(from)) {
-							utils.sendCmd(this.vm, cm.id, 'AcceptTransfer');
-							this.toastStore.addToast(`Auto-accepted transfer from ${from}`, ToastType.Info);
-						}
+					if (cm.state && terminalStates.includes(cm.state)) {
+						delete this.rates[cm.id];
+						this.consentSent.delete(cm.id);
+						delete this.alwaysAccept[cm.id];
 					}
 
 					// Desktop notification when a transfer lands and the window
@@ -408,6 +262,10 @@ export default {
 					} else {
 						// Push the new message if not found
 						this.requests.push(cm);
+					}
+					if (cm.rtype === 'Outbound' && cm.state === 'Finished') {
+						this.outboundAttempts.delete(cm.id);
+						await utils.stopDiscoveryIfIdle(this.vm);
 					}
 
 					return;
@@ -452,13 +310,8 @@ export default {
 					if (event.payload.type === 'over') {
 						this.isDragHovering = true;
 					} else if (event.payload.type === 'drop') {
-						console.log("Dropped");
 						this.isDragHovering = false;
-						this.outboundPayload = {
-							Files: event.payload.paths
-						} as OutboundPayload;
-						if (!this.discoveryRunning) await invoke('start_discovery');
-						this.discoveryRunning = true;
+						await this.selectFiles(event.payload.paths);
 					} else {
 						this.isDragHovering = false;
 					}
@@ -469,7 +322,7 @@ export default {
 			// (files as-is, text as a generated .txt). WebKitGTK never fires a
 			// 'paste' event outside editable elements, so listen for the key.
 			const onPasteKey = (e: KeyboardEvent) => {
-				if (!(e.ctrlKey || e.metaKey) || e.altKey || (e.key !== 'v' && e.key !== 'V') || e.repeat) return;
+				if (this.settingsOpen || !(e.ctrlKey || e.metaKey) || e.altKey || (e.key !== 'v' && e.key !== 'V') || e.repeat) return;
 				const el = document.activeElement;
 				if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || (el as HTMLElement).isContentEditable)) return;
 				e.preventDefault();
@@ -490,15 +343,67 @@ export default {
 		vm() {
 			return this;
 		},
-		displayedIsEmpty(): boolean {
-			return this.displayedItems.length == 0
-		},
 		displayedItems(): Array<DisplayedItem> {
 			return this._displayedItems(this);
-		}
+		},
+		devices(): Array<DisplayedItem> {
+			return this.displayedItems.filter((item) => item.endpoint);
+		},
+		activeTransfers(): Array<DisplayedItem> {
+			return this.displayedItems.filter((item) => !item.endpoint && !!item.state && !terminalStates.includes(item.state));
+		},
+		pastTransfers(): Array<DisplayedItem> {
+			return this.displayedItems.filter((item) => !item.endpoint && !!item.state && terminalStates.includes(item.state)).reverse();
+		},
+		sendingOutbound(): boolean {
+			return utils.hasActiveOutbound(this);
+		},
 	},
 
 	methods: {
+		async selectFiles(files: string[]) {
+			if (!files.length) return;
+			this.outboundPayload = { Files: files };
+			if (!this.discoveryRunning) {
+				try {
+					await invoke('start_discovery');
+					this.discoveryRunning = true;
+				} catch {
+					this.toastStore.addToast('Could not look for nearby devices. Choose the files again to retry.', ToastType.Error);
+				}
+			}
+		},
+		async removeSelectedFile(index: number) {
+			const selected = this.outboundPayload?.Files;
+			if (!selected || index < 0 || index >= selected.length) return;
+			const files = selected.filter((_, fileIndex) => fileIndex !== index);
+			if (files.length) this.outboundPayload = { Files: files };
+			else await utils.clearSending(this.vm);
+		},
+		async cancelFile(transferId: string, payloadId: string) {
+			try {
+				await utils.sendCmd(this.vm, transferId, 'CancelFile', payloadId);
+			} catch {
+				this.toastStore.addToast('Could not cancel that file.', ToastType.Error);
+			}
+		},
+		async chooseFiles() {
+			try {
+				const picked = await tauriDialog({ title: 'Choose files to send', directory: false, multiple: true });
+				if (picked === null) return;
+				const files = (Array.isArray(picked) ? picked : [picked]) as (string | { path: string })[];
+				await this.selectFiles(files.map((file) => typeof file === 'string' ? file : file.path));
+			} catch {
+				this.toastStore.addToast('Could not open the file picker.', ToastType.Error);
+			}
+		},
+		async sendTo(id: string, payload?: OutboundPayload, retryId?: string) {
+			try {
+				await utils.sendInfo(this.vm, id, payload ?? this.outboundPayload, retryId);
+			} catch (error) {
+				this.toastStore.addToast(typeof error === 'string' ? error : 'Could not start the transfer.', ToastType.Error);
+			}
+		},
 		collectPendingSend: async function() {
 			const files = await invoke('take_pending_send') as string[] | null;
 			if (files === null) return;
@@ -506,26 +411,14 @@ export default {
 				this.toastStore.addToast("Only files can be sent — folders were skipped", ToastType.Error);
 				return;
 			}
-			this.outboundPayload = {
-				Files: files
-			} as OutboundPayload;
-			if (!this.discoveryRunning) await invoke('start_discovery');
-			this.discoveryRunning = true;
-			this.toastStore.addToast(`Choose a device to send ${files.length} file(s)`, ToastType.Info);
+			await this.selectFiles(files);
 		},
 		pasteFromClipboard: async function() {
 			if (this.pasteInFlight) return;
 			this.pasteInFlight = true;
 			try {
 				const res = await invoke('resolve_paste') as { paths: string[], is_text: boolean };
-				this.outboundPayload = {
-					Files: res.paths
-				} as OutboundPayload;
-				if (!this.discoveryRunning) await invoke('start_discovery');
-				this.discoveryRunning = true;
-				this.toastStore.addToast(
-					res.is_text ? "Sharing clipboard text as a .txt file" : `Sharing ${res.paths.length} file(s) from clipboard`,
-					ToastType.Success);
+				await this.selectFiles(res.paths);
 			} catch (e) {
 				this.toastStore.addToast(typeof e === 'string' ? e : "Nothing shareable in clipboard", ToastType.Error);
 				console.error("Paste failed", e);
@@ -561,25 +454,34 @@ export default {
 			return i > 0 ? p.substring(0, i) : p;
 		},
 		acceptTransfer: async function(item: DisplayedItem) {
-			if (this.alwaysAccept[item.id] && item.name && item.name !== 'Unknown') {
-				await utils.addTrusted(this.vm, item.name);
-				this.toastStore.addToast(`Will auto-accept future transfers from ${item.name}`, ToastType.Info);
-			}
-			utils.sendCmd(this.vm, item.id, 'AcceptTransfer');
-		},
-		canRetry: function(item: DisplayedItem): boolean {
-			return !!this.outboundPayload
-				&& this.endpointsInfo.some((e) => e.id === item.id || (e.name ?? '') === item.name);
-		},
-		retrySend: async function(item: DisplayedItem) {
-			const ei = this.endpointsInfo.find((e) => e.id === item.id)
-				?? this.endpointsInfo.find((e) => (e.name ?? '') === item.name);
-			if (!ei || !this.outboundPayload) {
-				this.toastStore.addToast('Nothing to retry — paste or drop the files again', ToastType.Error);
+			if (this.consentSent.has(item.id)) return;
+			const trustDevice = this.alwaysAccept[item.id];
+			this.consentSent.add(item.id);
+			try {
+				await utils.sendCmd(this.vm, item.id, 'AcceptTransfer');
+			} catch {
+				this.consentSent.delete(item.id);
+				this.toastStore.addToast('Could not accept the transfer. Try again.', ToastType.Error);
 				return;
 			}
-			utils.removeRequest(this.vm, item.id);
-			await utils.sendInfo(this.vm, ei.id);
+			if (trustDevice && item.name && item.name !== 'Unknown') {
+				try {
+					await utils.addTrusted(this.vm, item.name);
+					this.toastStore.addToast(`Will auto-accept future transfers from ${item.name}`, ToastType.Info);
+				} catch {
+					this.toastStore.addToast('Could not save this device as trusted.', ToastType.Error);
+				}
+			}
+		},
+		canRetry: function(item: DisplayedItem): boolean {
+			return !!item.outbound && !this.sendingOutbound && !this.connectingId
+				&& !!utils.retryEndpoint(this.vm, item.id);
+		},
+		retrySend: async function(item: DisplayedItem) {
+			if (!this.canRetry(item)) return;
+			const target = utils.retryEndpoint(this.vm, item.id);
+			const attempt = this.outboundAttempts.get(item.id);
+			if (target && attempt) await this.sendTo(target.id, attempt.payload, item.id);
 		},
 	},
 }

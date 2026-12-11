@@ -130,3 +130,10 @@ pub fn get_startminimized(app_handle: &AppHandle) -> bool {
         .and_then(|json| json.as_bool())
         .unwrap_or_default()
 }
+
+
+pub fn is_trusted_name(app_handle: &AppHandle, name: &str) -> bool {
+    _get_store(app_handle).get("trusted_devices")
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .is_some_and(|names| names.iter().any(|n| n == name))
+}

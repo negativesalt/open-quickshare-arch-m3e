@@ -7,7 +7,7 @@
 //! flat shape and convert to/from the library's types, so the frontend is
 //! unchanged while the library keeps its richer model.
 use rqs_lib::channel::{ChannelMessage, Message, MessageClient, TransferAction, TransferKind};
-use rqs_lib::hdl::info::{TransferMetadata, TransferPayload};
+use rqs_lib::hdl::info::{FileState, TransferMetadata, TransferPayload};
 use rqs_lib::DeviceType;
 use rqs_lib::TransferState;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ pub enum ChannelAction {
     AcceptTransfer,
     RejectTransfer,
     CancelTransfer,
+    CancelFile,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -38,16 +39,27 @@ pub struct FrontRemoteDeviceInfo {
     pub device_type: DeviceType,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FrontFile {
+    pub id: String,
+    pub name: String,
+    pub state: FileState,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct FrontMeta {
     pub source: Option<FrontRemoteDeviceInfo>,
     pub pin_code: Option<String>,
     pub files: Option<Vec<String>>,
+    #[serde(default)]
+    pub file_states: Vec<FrontFile>,
     pub text_description: Option<String>,
     pub text_payload: Option<String>,
     pub text_type: Option<String>,
     pub destination: Option<String>,
     pub saved_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub skipped_empty_files: usize,
     pub ack_bytes: u64,
     pub total_bytes: u64,
 }
@@ -55,7 +67,11 @@ pub struct FrontMeta {
 impl FrontMeta {
     fn from_lib(md: TransferMetadata) -> Self {
         let (files, text_description, text_payload, text_type) = match &md.payload {
-            Some(TransferPayload::Files(v)) => (Some(v.clone()), None, None, None),
+            Some(TransferPayload::Files(paths)) => (
+                Some(paths.iter().enumerate().filter(|(index, _)| {
+                    md.file_states.get(*index).is_none_or(|file| file.state != FileState::Cancelled)
+                }).map(|(_, path)| path.clone()).collect()), None, None, None
+            ),
             Some(TransferPayload::Text(t)) => (
                 None,
                 md.payload_preview.clone(),
@@ -80,11 +96,17 @@ impl FrontMeta {
             }),
             pin_code: md.pin_code,
             files,
+            file_states: md.file_states.into_iter().map(|file| FrontFile {
+                id: file.id.to_string(),
+                name: file.name,
+                state: file.state,
+            }).collect(),
             text_description,
             text_payload,
             text_type,
             destination: md.destination,
             saved_paths: md.saved_paths,
+            skipped_empty_files: md.skipped_empty_files,
             ack_bytes: md.ack_bytes,
             total_bytes: md.total_bytes,
         }
@@ -98,6 +120,8 @@ pub struct FrontChannelMessage {
     pub direction: ChannelDirection,
     #[serde(default)]
     pub action: Option<ChannelAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_id: Option<String>,
     #[serde(default)]
     pub rtype: Option<TransferType>,
     #[serde(default)]
@@ -118,6 +142,7 @@ impl FrontChannelMessage {
             id: m.id,
             direction: ChannelDirection::LibToFront,
             action: None,
+            payload_id: None,
             rtype: Some(match client.kind {
                 TransferKind::Inbound => TransferType::Inbound,
                 TransferKind::Outbound => TransferType::Outbound,
@@ -149,15 +174,19 @@ impl FrontChannelMessage {
 }
 
 /// Convert a frontend command into the library's internal message.
-pub fn to_lib_message(fm: FrontChannelMessage) -> ChannelMessage {
+pub fn to_lib_message(fm: FrontChannelMessage) -> Result<ChannelMessage, String> {
     let action = match fm.action {
         Some(ChannelAction::AcceptTransfer) => TransferAction::ConsentAccept,
         Some(ChannelAction::RejectTransfer) => TransferAction::ConsentDecline,
         Some(ChannelAction::CancelTransfer) => TransferAction::TransferCancel,
-        None => TransferAction::TransferCancel,
+        Some(ChannelAction::CancelFile) => TransferAction::FileCancel(
+            fm.payload_id.as_deref().and_then(|id| id.parse().ok())
+                .ok_or_else(|| "Invalid file payload ID".to_owned())?
+        ),
+        None => return Err("Missing transfer action".to_owned()),
     };
-    ChannelMessage {
+    Ok(ChannelMessage {
         id: fm.id,
         msg: Message::Lib { action },
-    }
+    })
 }

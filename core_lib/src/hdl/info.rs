@@ -15,6 +15,20 @@ pub struct InternalFileInfo {
     pub file: Option<File>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FileState {
+    Pending,
+    Complete,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferFile {
+    pub id: i64,
+    pub name: String,
+    pub state: FileState,
+}
+
 #[derive(Debug, Clone)]
 pub enum TransferPayload {
     Files(Vec<String>),
@@ -69,6 +83,8 @@ pub struct TransferMetadata {
     /// Full path each received file is written to, in `payload` order —
     /// differs from destination/name when a clash renamed it to "name (1)".
     pub saved_paths: Option<Vec<String>>,
+    pub skipped_empty_files: usize,
+    pub file_states: Vec<TransferFile>,
 
     pub total_bytes: u64,
     pub ack_bytes: u64,

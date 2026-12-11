@@ -1,80 +1,25 @@
 <script setup lang="ts">
-import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
-import { TauriVM } from '../vue_lib/helper/ParamsHelper';
-import { PropType } from 'vue';
-
-const props = defineProps({
-	vm: {
-		type: Object as PropType<TauriVM>,
-		required: true
-	}
-});
-
-const emits = defineEmits(['outboundPayload', 'discoveryRunning']);
-
-function openFilePicker() {
-	props.vm.dialogOpen({
-		title: "Select a file to send",
-		directory: false,
-		multiple: true,
-	}).then(async (el) => {
-		let elem;
-		if (el === null) {
-			return;
-		}
-
-		if (el instanceof Array) {
-			if (el.length > 0 && Object.hasOwn(el[0], 'path')) {
-				elem = el.map((e) => e.path);
-			} else {
-				elem = el;
-			}
-		} else {
-			elem = [el];
-		}
-
-		emits('outboundPayload', {
-			Files: elem
-		} as OutboundPayload);
-		if (!props.vm.discoveryRunning) await props.vm.invoke('start_discovery');
-		emits('discoveryRunning');
-	})
-}
+defineProps<{ searching: boolean; hidden: boolean }>();
 </script>
 
 <template>
-	<h3 class="mb-4 font-medium text-xl">
-		<span v-if="props.vm.displayedIsEmpty">Ready to receive{{ props.vm.outboundPayload != undefined ? ' / send' : '' }}</span>
-		<span v-else>Nearby devices</span>
-	</h3>
-
-	<div v-if="props.vm.displayedIsEmpty && props.vm.endpointsInfo.length === 0" class="m-auto shrink-0 status-indicator status-indicator--success status-indicator--xl">
-		<div class="circle circle--animated circle-main" />
-		<div class="circle circle--animated circle-secondary" />
-		<div class="circle circle--animated circle-tertiary" />
-	</div>
-
-	<div
-		v-if="props.vm.displayedIsEmpty && props.vm.outboundPayload === undefined" class="w-full border dark:border-neutral-700
-        rounded-2xl p-6 flex flex-col shrink-0 justify-center items-center text-center transition duration-150 ease-in-out mt-auto"
-		:class="{'border-green-200 bg-green-100 dark:border-green-700 dark:bg-neutral-700 scale-105': props.vm.isDragHovering}">
-		<svg
-			xmlns="http://www.w3.org/2000/svg" height="24"
-			viewBox="0 -960 960 960" width="24" class="w-8 h-8">
-			<!-- eslint-disable-next-line -->
-            <path d="M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z" />
-		</svg>
-		<h4 class="mt-2 font-medium">
-			Drop files to send
-		</h4>
-		<p class="text-xs opacity-60 mt-1">
-			or press Ctrl+V to paste files or text
-		</p>
-		<div class="btn mt-2 active:scale-95 transition duration-150 ease-in-out" @click="openFilePicker()">
-			<svg xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 -960 960 960" width="24">
-				<path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z" />
+	<div class="empty-panel">
+		<div class="empty-icon" :class="{ searching }" aria-hidden="true">
+			<span class="empty-shape shape-cookie" />
+			<svg v-if="searching" class="empty-glyph" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+				<path class="arc" d="M8.5 15.5a5 5 0 0 1 0-7" /><path class="arc" d="M5.5 18.5a9.2 9.2 0 0 1 0-13" />
+				<circle cx="14" cy="12" r="2.2" fill="currentColor" stroke="none" /><path class="arc" d="M18.5 8.5a5 5 0 0 1 0 7" /><path class="arc" d="M21.5 5.5a9.2 9.2 0 0 1 0 13" />
 			</svg>
-			<span class="ml-2">Select</span>
+			<svg v-else-if="hidden" class="empty-glyph" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+				<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z" /><circle cx="12" cy="12" r="2.6" /><path d="m4 4 16 16" />
+			</svg>
+			<svg v-else class="empty-glyph" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+				<path d="M12 4v10m-4-4 4 4 4-4" /><path d="M4.5 14.5V18a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-3.5" />
+			</svg>
+		</div>
+		<div>
+			<h2>{{ searching ? 'Looking for nearby devices' : hidden ? 'This device is hidden' : 'Ready to receive' }}</h2>
+			<p>{{ searching ? 'Open Quick Share on the receiving device and make it visible.' : hidden ? 'Turn on visibility to receive files from nearby devices.' : 'Incoming transfers will appear here.' }}</p>
 		</div>
 	</div>
 </template>

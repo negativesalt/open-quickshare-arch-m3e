@@ -1,11 +1,23 @@
 use std::collections::HashMap;
 
-use info::{InternalFileInfo, TransferMetadata};
+use info::{FileState, InternalFileInfo, TransferMetadata};
 use p256::{PublicKey, SecretKey};
 
 use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::sharing_nearby::wifi_credentials_metadata::SecurityType;
 use crate::utils::RemoteDeviceInfo;
+
+/// Wi-Fi only: any non-empty payload negotiates Wi-Fi; Bluetooth carries
+/// discovery and the handshake, never file data.
+pub(crate) const PREFER_WIFI_ABOVE_BYTES: u64 = 0;
+
+/// MediumMetadata.supports_5_ghz: what the local radio really supports.
+pub(crate) fn local_supports_5ghz() -> bool {
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    return wifi_caps().supports_5ghz;
+    #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+    return true;
+}
 
 #[cfg(feature = "experimental")]
 mod ble;
@@ -104,6 +116,69 @@ pub struct InnerState {
     // pub text_is_url: bool,
     // pub wifi_ssid: Option<String>,
     pub payload_buffers: HashMap<i64, Vec<u8>>,
+}
+
+impl InnerState {
+    pub(crate) fn file_state(&self, id: i64) -> Option<FileState> {
+        self.transfer_metadata.as_ref()?.file_states.iter()
+            .find(|file| file.id == id).map(|file| file.state)
+    }
+
+    pub(crate) fn set_file_state(&mut self, id: i64, state: FileState) {
+        if let Some(file) = self.transfer_metadata.as_mut().and_then(|metadata| {
+            metadata.file_states.iter_mut().find(|file| file.id == id)
+        }) {
+            file.state = state;
+        }
+    }
+
+    pub(crate) fn cancel_file(&mut self, id: i64) -> Option<InternalFileInfo> {
+        let file = self.transferred_files.remove(&id)?;
+        self.set_file_state(id, FileState::Cancelled);
+        if let Some(metadata) = self.transfer_metadata.as_mut() {
+            metadata.total_bytes = metadata.total_bytes.saturating_sub(file.total_size as u64);
+            metadata.ack_bytes = metadata.ack_bytes.saturating_sub(file.bytes_transferred as u64);
+        }
+        self.payload_chunk_counts.remove(&id);
+        Some(file)
+    }
+
+    pub(crate) fn file_result(&self) -> TransferState {
+        if self.transfer_metadata.as_ref().is_some_and(|metadata| {
+            !metadata.file_states.is_empty() && metadata.file_states.iter().all(|file| file.state == FileState::Cancelled)
+        }) {
+            TransferState::Cancelled
+        } else {
+            TransferState::Finished
+        }
+    }
+}
+
+pub(crate) fn file_cancel_frame(file: &InternalFileInfo) -> crate::location_nearby_connections::OfflineFrame {
+    use crate::location_nearby_connections as wire;
+    use wire::payload_transfer_frame::{ControlMessage, PacketType, PayloadHeader, control_message, payload_header};
+
+    wire::OfflineFrame {
+        version: Some(wire::offline_frame::Version::V1.into()),
+        v1: Some(wire::V1Frame {
+            r#type: Some(wire::v1_frame::FrameType::PayloadTransfer.into()),
+            payload_transfer: Some(wire::PayloadTransferFrame {
+                packet_type: Some(PacketType::Control.into()),
+                payload_header: Some(PayloadHeader {
+                    id: Some(file.payload_id),
+                    r#type: Some(payload_header::PayloadType::File.into()),
+                    total_size: Some(file.total_size),
+                    ..Default::default()
+                }),
+                control_message: Some(ControlMessage {
+                    event: Some(control_message::EventType::PayloadCanceled.into()),
+                    offset: Some(file.bytes_transferred),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
 }
 
 #[derive(Debug, Clone)]

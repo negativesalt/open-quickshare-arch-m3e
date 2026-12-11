@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,12 +16,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
-use super::{InnerState, TransferState};
+use super::{InnerState, TransferState, file_cancel_frame};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
-use crate::hdl::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
+use crate::hdl::info::{FileState, InternalFileInfo, TransferFile, TransferMetadata, TransferPayload, TransferPayloadKind};
 use crate::location_nearby_connections::payload_transfer_frame::{
-    PacketType, PayloadChunk, PayloadHeader, payload_header,
+    PacketType, PayloadChunk, PayloadHeader, control_message, payload_header,
 };
 use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
@@ -92,6 +92,36 @@ fn dest_file_name(name: &str, mime_type: &str) -> String {
     }
 }
 
+fn create_receive_file(path: &std::path::Path) -> std::io::Result<(PathBuf, File)> {
+    let mut destination = path.to_path_buf();
+    for suffix in 1.. {
+        match File::options().write(true).create_new(true).open(&destination) {
+            Ok(file) => return Ok((destination, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut filename = path.file_stem().unwrap_or_default().to_os_string();
+                filename.push(format!(" ({suffix})"));
+                if let Some(extension) = path.extension() {
+                    filename.push(".");
+                    filename.push(extension);
+                }
+                destination = path.with_file_name(filename);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+fn remove_incomplete_file(file: &InternalFileInfo) {
+    let (Some(opened), Ok(on_disk)) = (&file.file, std::fs::symlink_metadata(&file.file_url)) else { return; };
+    if let Ok(original) = opened.metadata()
+        && original.dev() == on_disk.dev() && original.ino() == on_disk.ino()
+        && let Err(error) = std::fs::remove_file(&file.file_url)
+    {
+        warn!("Could not remove an incomplete received file: {error}");
+    }
+}
+
 /// If `buf` begins with a complete `[len][OfflineFrame]` that is a bandwidth-upgrade
 /// CLIENT_INTRODUCTION, returns the peer's endpoint_id. Used by the TCP server to
 /// route an upgraded connection to its in-flight BLE session instead of treating it
@@ -148,10 +178,6 @@ async fn send_frame_on<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Payloads at or below this finish over Bluetooth without a hotspot upgrade
-/// (the receive-side twin of the send path's pure-Bluetooth size guard).
-const SMALL_RECEIVE_BYTES: u64 = 1024 * 1024;
-
 /// How long the sender gets to answer a role-switch request with its hotspot.
 const ROLE_SWITCH_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -161,7 +187,7 @@ const ROLE_SWITCH_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 /// future (a `select!` branch losing, a timeout firing) and calling it again
 /// later resumes the same frame. The bandwidth-upgrade waits rely on that --
 /// they time out and then carry on over the same channel.
-async fn read_frame_resumable<S: AsyncRead + Unpin>(
+pub(super) async fn read_frame_resumable<S: AsyncRead + Unpin>(
     socket: &mut S,
     rx_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, anyhow::Error> {
@@ -224,6 +250,11 @@ pub struct InboundRequest<S = TcpStream> {
     /// Whether the sender's ConnectionRequest advertised Wi-Fi Direct GO or
     /// Wi-Fi Hotspot host support in `medium_metadata.medium_role`.
     peer_can_host_wifi: bool,
+    /// The sender's MediumMetadata.supports_5_ghz (false when not reported).
+    peer_supports_5ghz: bool,
+    /// Every Wi-Fi upgrade attempt has failed; cancel instead of receiving
+    /// file data over Bluetooth.
+    bwu_gave_up: bool,
     /// Host our own hotspot for the next upgrade attempt (no shared LAN with
     /// the sender, or the LAN offer already failed once).
     bwu_try_hotspot: bool,
@@ -247,6 +278,14 @@ pub struct InboundRequest<S = TcpStream> {
     join_guard: Option<crate::hdl::JoinGuard>,
 }
 
+impl<S> Drop for InboundRequest<S> {
+    fn drop(&mut self) {
+        for file in self.state.transferred_files.values() {
+            remove_incomplete_file(file);
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     pub fn new(socket: S, id: String, sender: Sender<ChannelMessage>) -> Self {
         let receiver = sender.subscribe();
@@ -267,6 +306,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             bwu_tcp_port: None,
             bwu_pending: false,
             bwu_attempts: 0,
+            peer_supports_5ghz: false,
+            bwu_gave_up: false,
             post_accept_lan_tries: 0,
             bwu_retry_at: None,
             remote_ip: None,
@@ -301,12 +342,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     /// Schedule a Wi-Fi upgrade re-offer with backoff. A transfer that fell
     /// back to BLE stays painfully slow otherwise; the phone's Wi-Fi usually
     /// comes back a few seconds after it leaves the share-sheet scan.
-    fn schedule_bwu_retry(&mut self) {
+    pub(super) fn schedule_bwu_retry(&mut self) {
         const DELAYS: [u64; 3] = [6, 15, 30];
-        if self.bwu_tcp_port.is_none() {
-            return;
-        }
-        let Some(delay) = DELAYS.get(self.bwu_attempts as usize) else {
+        let Some(delay) = DELAYS.get(self.bwu_attempts as usize).filter(|_| self.bwu_tcp_port.is_some()) else {
+            // Out of retries: let do_bwu cancel shortly.
+            self.bwu_gave_up = true;
+            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
             return;
         };
         self.bwu_attempts += 1;
@@ -331,15 +372,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             self.bwu_try_hotspot = false;
             self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
             info!("BWU: will re-offer WIFI_LAN in 4s (hotspot is gated on consent anyway)");
-        } else if lan_plausible && self.post_accept_lan_tries == 0 {
+        } else if lan_plausible && self.bwu_attempts < 2 && self.post_accept_lan_tries == 0 {
             self.post_accept_lan_tries += 1;
             self.bwu_try_hotspot = false;
-            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
-            info!("BWU: one more WIFI_LAN offer in 2s, then the hotspot");
+            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+            info!("BWU: one more WIFI_LAN offer in 1s, then the hotspot");
         } else {
             self.bwu_try_hotspot = true;
-            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
-            info!("BWU: falling back to the hotspot path in 2s");
+            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+            info!("BWU: falling back to the hotspot path");
         }
     }
 
@@ -448,14 +489,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     /// bandwidth upgrade without dispatching to the payload state machine.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
         let data = self.read_frame().await?;
+        self.decode_current_channel(&data).await
+    }
+
+    async fn decode_current_channel(&mut self, data: &[u8]) -> anyhow::Result<OfflineFrame> {
         if data.is_empty() {
             return Err(anyhow!("bad frame length 0"));
         }
         if self.plaintext_channel {
-            return Ok(OfflineFrame::decode(&*data)?);
+            return Ok(OfflineFrame::decode(data)?);
         }
 
-        let smsg = SecureMessage::decode(&*data)?;
+        let smsg = SecureMessage::decode(data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
         hmac.update(&smsg.header_and_body);
         if hmac.verify_slice(&smsg.signature).is_err() {
@@ -479,59 +524,78 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         Ok(OfflineFrame::decode(d2d_msg.message())?)
     }
 
-    pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        tokio::select! {
-            i = self.receiver.recv() => {
-                match i {
-                    Ok(channel_msg) => {
-                        if channel_msg.id != self.state.id {
-                            return Ok(());
-                        }
-
-                        if let channel::Message::Lib { action } = &channel_msg.msg {
-                            debug!("inbound: got: {:?}", channel_msg);
-                            match action {
-                                TransferAction::ConsentAccept => {
-                                    self.accept_transfer().await?;
-                                },
-                                TransferAction::ConsentDecline => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Rejected;
-                                        },
-                                        true,
-                                    ).await;
-
-                                    self.reject_transfer(Some(
-                                        sharing_nearby::connection_response_frame::Status::Reject
-                                    )).await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                                TransferAction::TransferCancel => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Cancelled;
-                                        },
-                                        true,
-                                    ).await;
-                                    self.disconnection().await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                            }
-                        }
-
-                    }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
-                    }
-                }
-            },
-            frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
-                self._handle(frame?).await?
-            }
+    async fn handle_action(&mut self, message: ChannelMessage) -> anyhow::Result<()> {
+        if message.id != self.state.id {
+            return Ok(());
         }
+        let channel::Message::Lib { action } = message.msg else { return Ok(()); };
+        match action {
+            TransferAction::ConsentAccept => self.accept_transfer().await,
+            TransferAction::ConsentDecline if self.state.state == TransferState::WaitingForUserConsent => {
+                self.update_state(|state| state.state = TransferState::Rejected, true).await;
+                self.reject_transfer(Some(sharing_nearby::connection_response_frame::Status::Reject)).await?;
+                Err(anyhow!(crate::errors::AppError::NotAnError))
+            }
+            TransferAction::TransferCancel => {
+                self.update_state(|state| state.state = TransferState::Cancelled, true).await;
+                self.disconnection().await?;
+                Err(anyhow!(crate::errors::AppError::NotAnError))
+            }
+            TransferAction::FileCancel(id) if self.state.state == TransferState::ReceivingFiles => {
+                self.cancel_inbound_file(id, true).await
+            }
+            _ => Ok(()),
+        }
+    }
 
+    pub async fn handle(&mut self) -> anyhow::Result<()> {
+        let retry_at = self.bwu_retry_at;
+        tokio::select! {
+            message = self.receiver.recv() => {
+                if let Ok(message) = message { self.handle_action(message).await?; }
+            }
+            frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                self._handle(frame?).await?;
+            }
+            _ = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
         Ok(())
+    }
+
+    async fn finish_inbound_files(&mut self) -> anyhow::Result<()> {
+        if !self.state.transferred_files.is_empty() {
+            self.update_state(|_| {}, true).await;
+            return Ok(());
+        }
+        let outcome = self.state.file_result();
+        info!("Inbound file transfer ended with {outcome:?}");
+        self.update_state(|state| state.state = outcome, true).await;
+        self.disconnection().await?;
+        Err(anyhow!(crate::errors::AppError::NotAnError))
+    }
+
+    async fn cancel_inbound_file(&mut self, id: i64, notify_peer: bool) -> anyhow::Result<()> {
+        let Some(file) = self.state.cancel_file(id) else { return Ok(()); };
+        remove_incomplete_file(&file);
+        if let Some(paths) = self.state.transfer_metadata.as_mut().and_then(|meta| meta.saved_paths.as_mut()) {
+            paths.retain(|path| std::path::Path::new(path) != file.file_url);
+        }
+        if notify_peer {
+            self.encrypt_and_send(&file_cancel_frame(&file)).await?;
+        }
+        self.finish_inbound_files().await
+    }
+
+    /// Close the UI card when an inbound Bluetooth session disappears unexpectedly.
+    pub async fn report_transport_closed(&mut self) {
+        if !matches!(self.state.state, TransferState::Initial | TransferState::Finished | TransferState::Rejected | TransferState::Cancelled | TransferState::Disconnected) {
+            self.update_state(|state| state.state = TransferState::Disconnected, true).await;
+        }
     }
 
     pub async fn _handle(&mut self, frame_data: Vec<u8>) -> Result<(), anyhow::Error> {
@@ -648,6 +712,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         // same subnet → offer our LAN socket; different/absent → host a hotspot.
         // `mediums` is no guide: a Pixel on our own network omits WIFI_LAN
         // here and still takes the LAN offer a few seconds in.
+        self.peer_supports_5ghz = connection_request
+            .medium_metadata
+            .as_ref()
+            .and_then(|m| m.supports_5_ghz)
+            .unwrap_or(false);
         self.peer_can_host_wifi = connection_request
             .medium_metadata
             .as_ref()
@@ -657,6 +726,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     || r.support_wifi_hotspot_host == Some(true)
             })
             .unwrap_or(false);
+        info!("BWU: sender supports hosting={}, 5 GHz={}", self.peer_can_host_wifi, self.peer_supports_5ghz);
         self.remote_ip = connection_request
             .medium_metadata
             .as_ref()
@@ -958,6 +1028,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     .payload_header
                     .as_ref()
                     .ok_or_else(|| anyhow!("Missing required fields"))?;
+                if payload_transfer.packet_type() != PacketType::Data {
+                    if header.r#type() == payload_header::PayloadType::File
+                        && payload_transfer.control_message.as_ref().is_some_and(|ctrl| {
+                            ctrl.event() == control_message::EventType::PayloadCanceled
+                        })
+                    {
+                        return self.cancel_inbound_file(header.id(), false).await;
+                    }
+                    return Ok(());
+                }
+                if header.r#type() == payload_header::PayloadType::File
+                    && self.state.file_state(header.id()) == Some(FileState::Cancelled)
+                {
+                    // Data already queued by the sender can arrive after cancellation.
+                    return Ok(());
+                }
                 let chunk = payload_transfer
                     .payload_chunk
                     .as_ref()
@@ -1171,7 +1257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             file_internal
                                 .file
                                 .as_ref()
-                                .unwrap()
+                                .ok_or_else(|| anyhow!("File data arrived before acceptance"))?
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
                             let file_done =
@@ -1196,19 +1282,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             )
                             .await;
                         } else if (chunk.flags() & 1) == 1 {
+                            anyhow::ensure!(current_offset == file_internal.total_size, "File ended before all bytes arrived");
                             self.state.transferred_files.remove(&payload_id);
-                            if self.state.transferred_files.is_empty() {
-                                info!("Transfer finished");
-                                self.update_state(
-                                    |e| {
-                                        e.state = TransferState::Finished;
-                                    },
-                                    true,
-                                )
-                                .await;
-                                self.disconnection().await?;
-                                return Err(anyhow!(crate::errors::AppError::NotAnError));
-                            }
+                            self.state.payload_chunk_counts.remove(&payload_id);
+                            self.state.set_file_state(payload_id, FileState::Complete);
+                            self.finish_inbound_files().await?;
                         }
                     }
                     payload_header::PayloadType::Stream => {
@@ -1223,8 +1301,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                trace!("Sending keepalive");
-                self.send_keepalive(true).await?;
+                // Like Nearby's EndpointManager: answer pings only, never acks.
+                if !v1_frame.keep_alive.as_ref().is_some_and(|k| k.ack()) {
+                    trace!("Sending keepalive");
+                    self.send_keepalive(true).await?;
+                }
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
                 // A BWU frame outside do_bwu: the phone finishing (or retrying)
@@ -1284,6 +1365,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     );
                     self.encrypt_and_send(&ack).await?;
                 }
+            }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry => {
+                debug!("Ignoring BandwidthUpgradeRetry frame");
             }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
@@ -1424,68 +1508,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         if !introduction.file_metadata.is_empty() && introduction.text_metadata.is_empty() {
             trace!("process_introduction: handling file_metadata");
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
-            let mut saved_paths = Vec::with_capacity(introduction.file_metadata.len());
+            let mut file_states = Vec::with_capacity(introduction.file_metadata.len());
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
-                let resolved_name = dest_file_name(file.name(), file.mime_type());
-                info!("File name: {} (as {})", file.name(), resolved_name);
-
-                let mut dest = get_download_dir();
-                dest.push(&resolved_name);
-
-                info!("Destination: {:?}", dest);
-                if dest.exists() {
-                    let mut counter = 1;
-                    dest.pop();
-
-                    loop {
-                        // How name conflict resolution happens in most software,
-                        // lorem.txt
-                        // lorem (1).txt
-                        // ...
-                        let incremented_file_path = {
-                            let file_path = PathBuf::from(&resolved_name);
-
-                            let incremented_file_stem = format!(
-                                "{} ({counter})",
-                                file_path
-                                    .file_stem()
-                                    .and_then(|it| it.to_str())
-                                    .expect("Must be UTF-8 since Path is derived from String"),
-                            );
-
-                            let incremented_file_path =
-                                file_path.with_file_name(incremented_file_stem);
-
-                            file_path
-                                .extension()
-                                .map(|it| incremented_file_path.with_extension(it))
-                                .unwrap_or_else(|| incremented_file_path)
-                        };
-
-                        dest.push(incremented_file_path);
-                        if !dest.exists() {
-                            break;
-                        }
-                        dest.pop();
-                        counter += 1;
-                    }
-
-                    info!("New destination: {:?}", dest);
-                }
-
-                saved_paths.push(dest.to_string_lossy().into_owned());
-                let info = InternalFileInfo {
-                    payload_id: file.payload_id(),
-                    file_url: dest,
+                let basename = std::path::Path::new(file.name()).file_name()
+                    .ok_or_else(|| anyhow!("Received a file without a name"))?;
+                let resolved_name = dest_file_name(&basename.to_string_lossy(), file.mime_type());
+                let id = file.payload_id();
+                anyhow::ensure!(file.size() >= 0 && !self.state.transferred_files.contains_key(&id), "Invalid file metadata");
+                total_bytes = total_bytes.checked_add(file.size() as u64)
+                    .ok_or_else(|| anyhow!("Incoming file size exceeds the supported total"))?;
+                self.state.transferred_files.insert(id, InternalFileInfo {
+                    payload_id: id,
+                    file_url: get_download_dir().join(&resolved_name),
                     bytes_transferred: 0,
                     total_size: file.size(),
                     file: None,
-                };
-                total_bytes += info.total_size as u64;
-                self.state.transferred_files.insert(file.payload_id(), info);
-                files_name.push(resolved_name.clone());
+                });
+                file_states.push(TransferFile { id, name: resolved_name.clone(), state: FileState::Pending });
+                files_name.push(resolved_name);
             }
 
             let metadata = TransferMetadata {
@@ -1495,7 +1537,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 payload_preview: Default::default(),
                 payload: Some(TransferPayload::Files(files_name)),
                 destination: Some(get_download_dir().to_string_lossy().into_owned()),
-                saved_paths: Some(saved_paths),
+                saved_paths: Some(Vec::new()),
+                skipped_empty_files: 0,
+                file_states,
                 pin_code: self.state.pin_code.clone(),
                 total_bytes,
                 ack_bytes: Default::default(),
@@ -1520,6 +1564,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         source: self.state.remote_device_info.clone(),
                         destination: None,
                         saved_paths: None,
+                        skipped_empty_files: 0,
+                        file_states: Vec::new(),
                         payload_kind: TransferPayloadKind::Url,
                         payload_preview: Some(meta.text_title.clone().unwrap_or_default()),
                         pin_code: self.state.pin_code.clone(),
@@ -1546,6 +1592,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         source: self.state.remote_device_info.clone(),
                         destination: None,
                         saved_paths: None,
+                        skipped_empty_files: 0,
+                        file_states: Vec::new(),
                         payload_kind: TransferPayloadKind::Text,
                         payload_preview: Some(meta.text_title.clone().unwrap_or_default()),
                         pin_code: self.state.pin_code.clone(),
@@ -1581,6 +1629,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 source: self.state.remote_device_info.clone(),
                 destination: None,
                 saved_paths: None,
+                skipped_empty_files: 0,
+                file_states: Vec::new(),
                 payload_kind: TransferPayloadKind::WiFi,
                 payload_preview: Some(meta.ssid.clone().unwrap_or_default()),
                 pin_code: self.state.pin_code.clone(),
@@ -1634,14 +1684,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
-        let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+        if self.state.state != TransferState::WaitingForUserConsent {
+            return Ok(());
+        }
 
-        for id in ids {
-            let mfi = self.state.transferred_files.get_mut(&id).unwrap();
-
-            let file = File::create(&mfi.file_url)?;
-            info!("Created file: {:?}", file);
-            mfi.file = Some(file);
+        if let Some(meta) = self.state.transfer_metadata.as_mut() {
+            let mut paths = Vec::with_capacity(meta.file_states.len());
+            for entry in &meta.file_states {
+                if let Some(file) = self.state.transferred_files.get_mut(&entry.id) {
+                    let (path, output) = create_receive_file(&file.file_url)?;
+                    paths.push(path.to_string_lossy().into_owned());
+                    file.file_url = path;
+                    file.file = Some(output);
+                }
+            }
+            if !paths.is_empty() {
+                meta.saved_paths = Some(paths);
+            }
         }
 
         let frame = sharing_nearby::Frame {
@@ -1668,6 +1727,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         if self.bwu_try_hotspot {
             self.bwu_pending = true;
             self.bwu_retry_at = None;
+        } else if self.bwu_retry_at.is_some() {
+            // Pre-consent WIFI_LAN already failed once; re-check promptly now
+            // that the user accepted instead of waiting out the idle timer.
+            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(300));
         }
 
         Ok(())
@@ -2093,6 +2156,22 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             return Ok(());
         }
 
+        // Wi-Fi only: stop instead of receiving file data over Bluetooth.
+        if self.bwu_gave_up {
+            warn!("BWU: Wi-Fi connection with the sender could not be set up; cancelling (Bluetooth is not used for file data)");
+            self.update_state(|e| e.state = TransferState::Cancelled, true).await;
+            self.disconnection().await?;
+            return Err(anyhow!(crate::errors::AppError::NotAnError));
+        }
+
+        // Another transfer temporarily owns wlan0 (e.g. hotspot 10.42.0.1);
+        // don't mistake its AP gateway IP for a shared WIFI_LAN network.
+        if crate::hdl::is_wifi_busy() {
+            debug!("BWU: wlan0 busy with another Wi-Fi upgrade; deferring BWU check");
+            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+            return Ok(());
+        }
+
         // Pick the upgrade path. Same LAN → offer our LAN ip:port (phone
         // connects to us over the network). Different or unknown network →
         // host a hotspot the phone joins. A failed attempt flips the choice
@@ -2123,7 +2202,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 .as_ref()
                 .map(|m| m.total_bytes)
                 .unwrap_or(0);
-            if total_bytes <= SMALL_RECEIVE_BYTES {
+            if total_bytes <= crate::hdl::PREFER_WIFI_ABOVE_BYTES {
                 info!("BWU: {total_bytes}-byte payload; staying on Bluetooth, no hotspot");
                 return Ok(());
             }
@@ -2131,14 +2210,23 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         }
 
         // The offer names one address; with a bind list in force, listen on
-        // just that one rather than the wildcard.
-        let ip = crate::utils::listen_ipv4()
-            .ok_or_else(|| anyhow!("no local IPv4 address for bandwidth upgrade"))?;
-        let bind_ip = match crate::listen::bind_targets() {
-            Some(_) => std::net::Ipv4Addr::from(ip),
-            None => std::net::Ipv4Addr::UNSPECIFIED,
+        // just that one rather than the wildcard. If we have no LAN IPv4 right
+        // now (e.g. PC disconnected from Wi-Fi), switch cleanly via fallback
+        // instead of throwing an error that sleeps 6s/15s/30s over BLE.
+        let Some(ip) = self
+            .remote_ip
+            .and_then(crate::utils::listen_ipv4_for)
+            .or_else(crate::utils::listen_ipv4)
+        else {
+            info!("BWU: no local IPv4 address for WIFI_LAN; switching to Wi-Fi Direct / hotspot");
+            self.bwu_failure_fallback();
+            return Ok(());
         };
-        let listener = tokio::net::TcpListener::bind((bind_ip, 0)).await?;
+        let bind_ip = std::net::Ipv4Addr::from(ip);
+        let listener = match tokio::net::TcpListener::bind((bind_ip, 61813)).await {
+            Ok(l) => l,
+            Err(_) => tokio::net::TcpListener::bind((bind_ip, 0)).await?,
+        };
         let port = listener.local_addr()?.port();
 
         // Offer WIFI_LAN over the encrypted BLE channel.
@@ -2163,8 +2251,11 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         return Ok(());
                     }
                 },
-                frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                action = self.receiver.recv() => {
+                    if let Ok(action) = action { self.handle_action(action).await?; }
+                }
+                frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                    let offline = self.decode_current_channel(&frame?).await?;
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2182,9 +2273,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                     // Keep the handshake moving (paired-key frames, keep-alives,
                     // even the consent response arrive here).
-                    if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU wait: error processing frame: {e}");
-                    }
+                    self.process_offline_frame(offline).await?;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     warn!("BWU: no TCP upgrade within timeout; staying on BLE");
@@ -2195,7 +2284,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         };
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = read_frame_from(&mut tcp).await?;
+        let intro = tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp)).await??;
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU: TCP intro frame type={:?}",
@@ -2218,6 +2307,26 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
         Ok(())
+    }
+
+    async fn send_upgrade_failure(
+        &mut self,
+        medium: location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium,
+    ) {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            EventType, UpgradePathInfo,
+        };
+        let failure = UpgradePathInfo {
+            medium: Some(medium.into()),
+            ..Default::default()
+        };
+        let _ = self
+            .encrypt_and_send(&Self::bwu_frame(
+                EventType::UpgradeFailure,
+                Some(failure),
+                None,
+            ))
+            .await;
     }
 
     /// Ask the sending phone to host a Wi-Fi Direct / hotspot group via
@@ -2257,8 +2366,8 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             upgrade_path_request: Some(UpgradePathRequest {
                 mediums: vec![UpMedium::WifiHotspot.into()],
                 medium_meta_data: Some(MediumMetadata {
-                    supports_5_ghz: Some(true),
-                    supports_6_ghz: Some(true),
+                    supports_5_ghz: Some(crate::hdl::local_supports_5ghz()),
+                    supports_6_ghz: None,
                     ap_frequency: Some(-1),
                     medium_role: Some(MediumRole {
                         support_wifi_direct_group_client: Some(true),
@@ -2292,18 +2401,16 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // our own while the phone's is still starting loses the transfer.
         let deadline = tokio::time::Instant::now() + ROLE_SWITCH_OFFER_TIMEOUT;
         let offer = loop {
-            let offline = match tokio::time::timeout_at(
-                deadline,
-                self.read_encrypted_offline_frame(),
-            )
-            .await
-            {
-                Ok(Ok(f)) => f,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    info!(
-                        "BWU: phone didn't answer UPGRADE_PATH_REQUEST in time; falling back to local hotspot"
-                    );
+            let offline = tokio::select! {
+                action = self.receiver.recv() => {
+                    if let Ok(action) = action { self.handle_action(action).await?; }
+                    continue;
+                }
+                frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                    self.decode_current_channel(&frame?).await?
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    info!("BWU: sender did not offer a Wi-Fi group; trying a local link");
                     return Ok(false);
                 }
             };
@@ -2335,9 +2442,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     }
                 }
             }
-            if let Err(e) = self.process_offline_frame(offline).await {
-                debug!("BWU: role-switch wait: error processing frame: {e}");
-            }
+            self.process_offline_frame(offline).await?;
         };
 
         let medium = offer.medium();
@@ -2368,10 +2473,20 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             });
         let Some((ssid, password, gateway, port, freq)) = creds else {
             info!("BWU: role-switch {medium:?} offer had no Wi-Fi credentials; falling back");
+            self.send_upgrade_failure(medium).await;
             return Ok(false);
         };
         if ssid.is_empty() || password.is_empty() {
             info!("BWU: role-switch {medium:?} offer had empty SSID/password; falling back");
+            self.send_upgrade_failure(medium).await;
+            return Ok(false);
+        }
+        if freq > 0 && freq < 5000 && crate::hdl::can_host_5ghz_ap().await {
+            info!(
+                "BWU: role-switch {medium:?} '{ssid}' is 2.4 GHz ({freq} MHz) while we can host 5 GHz; falling back to local 5 GHz hotspot"
+            );
+            self.send_upgrade_failure(medium).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             return Ok(false);
         }
 
@@ -2382,6 +2497,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             Ok(g) => g,
             Err(e) => {
                 warn!("BWU: couldn't join phone's '{ssid}' ({e}); falling back to local hotspot");
+                self.send_upgrade_failure(medium).await;
                 return Ok(false);
             }
         };
@@ -2389,6 +2505,8 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             Ok(ip) => ip,
             Err(_) => {
                 warn!("BWU: unusable phone gateway '{gateway}'; falling back to local hotspot");
+                drop(guard);
+                self.send_upgrade_failure(medium).await;
                 return Ok(false);
             }
         };
@@ -2407,6 +2525,8 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 }
                 _ => {
                     warn!("BWU: couldn't reach phone at {gw}:{port} on '{ssid}'; falling back");
+                    drop(guard);
+                    self.send_upgrade_failure(medium).await;
                     return Ok(false);
                 }
             }
@@ -2422,9 +2542,22 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 supports_disabling_encryption: Some(offer_disables_enc),
             }),
         );
-        send_frame_on(&mut tcp, &intro.encode_to_vec()).await?;
+        if let Err(e) = send_frame_on(&mut tcp, &intro.encode_to_vec()).await {
+            warn!("BWU: failed to send CLIENT_INTRODUCTION on '{ssid}' ({e}); falling back");
+            drop(guard);
+            self.send_upgrade_failure(medium).await;
+            return Ok(false);
+        }
         if wants_ack {
-            let _ = tokio::time::timeout(Duration::from_secs(3), read_frame_from(&mut tcp)).await;
+            match tokio::time::timeout(Duration::from_secs(3), read_frame_from(&mut tcp)).await {
+                Ok(Ok(_)) | Err(_) => {}
+                Ok(Err(e)) => {
+                    warn!("BWU: role-switch TCP closed before ACK on '{ssid}' ({e}); falling back");
+                    drop(guard);
+                    self.send_upgrade_failure(medium).await;
+                    return Ok(false);
+                }
+            }
         }
 
         // Drain the BLE channel while it's still encrypted, then close & swap.
@@ -2443,34 +2576,34 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         Ok(true)
     }
 
-    /// Host a hotspot and offer it to the sender (no shared LAN): tries
-    /// dynamic role switch first so the phone hosts 5 GHz Wi-Fi Direct, and
-    /// falls back to hosting our own 2.4 GHz hotspot if declined.
-    async fn do_bwu_hotspot(&mut self) -> Result<(), anyhow::Error> {
+    /// Starts a local hotspot (`start_hotspot`), advertises it to the sender,
+    /// and upgrades the session if the sender connects. Returns `Ok(true)` on
+    /// upgrade, or `Ok(false)` after tearing down the hotspot if hosting failed
+    /// or the sender couldn't join.
+    async fn try_host_hotspot_upgrade(&mut self) -> Result<bool, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo;
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
             Medium as UpMedium, WifiHotspotCredentials,
         };
 
-        match self.try_role_switch_join().await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => warn!("BWU: role switch error ({e}); falling back to local hotspot"),
-        }
-
-        let guard = match crate::hdl::start_hotspot().await {
+        let guard = match crate::hdl::start_hotspot(self.peer_supports_5ghz).await {
             Ok(g) => g,
             Err(e) => {
-                warn!("BWU: couldn't host a hotspot ({e}); staying on BLE");
-                // Only fall back to the LAN offer if we actually have a LAN.
-                self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                self.schedule_bwu_retry();
-                return Ok(());
+                warn!("BWU: couldn't host a hotspot ({e}); trying role switch");
+                return Ok(false);
             }
         };
-        let listener =
-            tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await?;
+        let listener = match tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await {
+            Ok(l) => l,
+            Err(_) => match tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT + 1)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!("BWU: couldn't bind hotspot listener ({e}); trying role switch");
+                    return Ok(false);
+                }
+            },
+        };
         let port = listener.local_addr()?.port();
         info!(
             "BWU: hosting hotspot '{}' (gateway {}:{port}) for the sender to join",
@@ -2497,8 +2630,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         .await?;
 
         // The phone must enable its radio, join our network and get DHCP —
-        // allow generously, while keeping the BLE channel read.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        // cap at 12s so role-switch fallback still has a live session if
+        // the sender declines SoftAPs silently.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         let mut tcp = loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -2507,14 +2641,15 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         break s;
                     }
                     Err(e) => {
-                        warn!("BWU: accept on the hotspot failed ({e}); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                        self.schedule_bwu_retry();
-                        return Ok(());
+                        warn!("BWU: accept on the hotspot failed ({e}); trying role switch");
+                        return Ok(false);
                     }
                 },
-                frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                action = self.receiver.recv() => {
+                    if let Ok(action) = action { self.handle_action(action).await?; }
+                }
+                frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                    let offline = self.decode_current_channel(&frame?).await?;
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2526,26 +2661,20 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         .map(|b| b.event_type() == EventType::UpgradeFailure)
                         .unwrap_or(false);
                     if is_upgrade_failure {
-                        warn!("BWU: sender couldn't join our hotspot (UPGRADE_FAILURE); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                        self.schedule_bwu_retry();
-                        return Ok(());
+                        warn!("BWU: sender couldn't join our hotspot (UPGRADE_FAILURE); trying role switch");
+                        return Ok(false);
                     }
-                    if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU hotspot wait: error processing frame: {e}");
-                    }
+                    self.process_offline_frame(offline).await?;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    warn!("BWU: sender never joined our hotspot; staying on BLE");
-                    self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                    self.schedule_bwu_retry();
-                    return Ok(());
+                    warn!("BWU: sender never joined our hotspot; trying role switch");
+                    return Ok(false);
                 }
             }
         };
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = read_frame_from(&mut tcp).await?;
+        let intro = tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp)).await??;
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU: hotspot intro frame type={:?}",
@@ -2567,6 +2696,65 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
+        Ok(true)
+    }
+
+    /// Host or join a direct Wi-Fi link (no shared LAN): when local 5 GHz AP
+    /// hosting is available (`wpa_supplicant` + channel 36 unlocked), start it
+    /// first (~1-2s startup + 5 GHz throughput) and fall back to role switch;
+    /// otherwise try role switch first so the peer can host 5 GHz directly.
+    async fn do_bwu_hotspot(&mut self) -> Result<(), anyhow::Error> {
+        // Android tablets prefer hosting their own 5 GHz AP;
+        // Android phones join PC-hosted 5 GHz cleanly and throttle if
+        // forced through a 2.4 GHz role-switch teardown first.
+        let peer_is_tablet = self
+            .state
+            .transfer_metadata
+            .as_ref()
+            .and_then(|m| m.source.as_ref())
+            .is_some_and(|s| format!("{:?}", s.device_type) == "Tablet");
+        let local_5ghz_first = !(peer_is_tablet && self.peer_can_host_wifi)
+            && self.peer_supports_5ghz
+            && crate::hdl::can_host_5ghz_ap().await;
+        if local_5ghz_first {
+            match self.try_host_hotspot_upgrade().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) if matches!(e.downcast_ref(), Some(crate::errors::AppError::NotAnError)) => {
+                    return Err(e);
+                }
+                Err(e) => warn!("BWU: 5 GHz local hotspot upgrade error ({e}); trying role switch"),
+            }
+            match self.try_role_switch_join().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) if matches!(e.downcast_ref(), Some(crate::errors::AppError::NotAnError)) => {
+                    return Err(e);
+                }
+                Err(e) => warn!("BWU: role switch error ({e}); staying on BLE"),
+            }
+        } else {
+            match self.try_role_switch_join().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) if matches!(e.downcast_ref(), Some(crate::errors::AppError::NotAnError)) => {
+                    return Err(e);
+                }
+                Err(e) => warn!("BWU: role switch error ({e}); falling back to local hotspot"),
+            }
+            match self.try_host_hotspot_upgrade().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) if matches!(e.downcast_ref(), Some(crate::errors::AppError::NotAnError)) => {
+                    return Err(e);
+                }
+                Err(e) => warn!("BWU: local hotspot upgrade error ({e}); staying on BLE"),
+            }
+        }
+
+        // Only fall back to the LAN offer if we actually have a LAN.
+        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+        self.schedule_bwu_retry();
         Ok(())
     }
 }
@@ -2615,5 +2803,105 @@ mod read_frame_tests {
 
         drop(tx);
         assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod repeated_consent_tests {
+    use super::*;
+    #[tokio::test]
+    async fn repeated_accept_does_not_reopen_files() {
+        let (_tx, rx) = tokio::io::duplex(64);
+        let (sender, _) = tokio::sync::broadcast::channel(8);
+        let mut inbound = InboundRequest::new(rx, "test".into(), sender);
+        inbound.state.state = TransferState::ReceivingFiles;
+        inbound.accept_transfer().await.unwrap();
+        assert_eq!(inbound.state.state, TransferState::ReceivingFiles);
+    }
+}
+
+#[cfg(test)]
+mod file_cancellation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wifi_retry_can_wake_an_idle_bluetooth_session() -> anyhow::Result<()> {
+        let (_peer, socket) = tokio::io::duplex(1024);
+        let (sender, _events) = tokio::sync::broadcast::channel(8);
+        let mut transfer = InboundRequest::new(socket, "idle".into(), sender);
+        transfer.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(5));
+        tokio::time::timeout(Duration::from_millis(500), transfer.handle()).await??;
+        assert!(transfer.bwu_retry_due());
+        assert!(!transfer.bwu_retry_due());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_removes_only_its_partial_file_and_keeps_receiving() -> anyhow::Result<()> {
+        let directory = std::env::temp_dir().join(format!("qs-cancel-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&directory)?;
+        let result: anyhow::Result<()> = async {
+            let original = directory.join("photo.txt");
+            std::fs::write(&original, b"existing")?;
+            let (partial, handle) = create_receive_file(&original)?;
+            handle.write_all_at(b"abc", 0)?;
+            let (mut peer, socket) = tokio::io::duplex(1024);
+            let (sender, _events) = tokio::sync::broadcast::channel(8);
+            let mut transfer = InboundRequest::new(socket, "receive".into(), sender);
+            transfer.plaintext_channel = true;
+            transfer.state.state = TransferState::ReceivingFiles;
+            transfer.state.transferred_files.insert(1, InternalFileInfo {
+                payload_id: 1, file_url: partial.clone(), bytes_transferred: 3, total_size: 8, file: Some(handle),
+            });
+            let (other, output) = create_receive_file(&directory.join("other.txt"))?;
+            transfer.state.transferred_files.insert(2, InternalFileInfo {
+                payload_id: 2, file_url: other.clone(), bytes_transferred: 0, total_size: 4, file: Some(output),
+            });
+            transfer.state.transfer_metadata = Some(TransferMetadata {
+                id: "receive".into(), source: None, pin_code: None, payload_kind: TransferPayloadKind::Files,
+                payload_preview: None, payload: Some(TransferPayload::Files(vec!["photo.txt".into(), "other.txt".into()])),
+                destination: None, saved_paths: Some(vec![partial.to_string_lossy().into_owned()]), skipped_empty_files: 0,
+                file_states: vec![
+                    TransferFile { id: 1, name: "photo.txt".into(), state: FileState::Pending },
+                    TransferFile { id: 2, name: "other.txt".into(), state: FileState::Pending },
+                ], total_bytes: 12, ack_bytes: 3,
+            });
+            transfer.cancel_inbound_file(1, true).await?;
+            assert!(!partial.exists());
+            assert_eq!(std::fs::read(original)?, b"existing");
+            assert_eq!(transfer.state.state, TransferState::ReceivingFiles);
+            assert!(transfer.state.transferred_files.contains_key(&2));
+            assert_eq!(transfer.state.file_state(1), Some(FileState::Cancelled));
+            let metadata = transfer.state.transfer_metadata.as_ref().unwrap();
+            assert_eq!((metadata.total_bytes, metadata.ack_bytes), (4, 0));
+            let mut buffer = Vec::new();
+            let cancel = OfflineFrame::decode(read_frame_resumable(&mut peer, &mut buffer).await?.as_slice())?;
+            let payload = cancel.v1.unwrap().payload_transfer.unwrap();
+            assert_eq!(payload.packet_type(), PacketType::Control);
+            assert_eq!(payload.payload_header.unwrap().id(), 1);
+            assert_eq!(payload.control_message.unwrap().event(), control_message::EventType::PayloadCanceled);
+            let packet = |id, offset, flags, body| OfflineFrame {
+                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                v1: Some(location_nearby_connections::V1Frame {
+                    r#type: Some(location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into()),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data.into()),
+                        payload_header: Some(PayloadHeader { id: Some(id), r#type: Some(payload_header::PayloadType::File.into()), ..Default::default() }),
+                        payload_chunk: Some(PayloadChunk { offset: Some(offset), flags: Some(flags), body, ..Default::default() }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            transfer.process_offline_frame(packet(1, 3, 0, Some(vec![0]))).await?;
+            transfer.process_offline_frame(packet(2, 0, 0, Some(b"kept".to_vec()))).await?;
+            let finished = transfer.process_offline_frame(packet(2, 4, 1, None)).await.unwrap_err();
+            assert!(matches!(finished.downcast_ref(), Some(crate::errors::AppError::NotAnError)));
+            assert_eq!(transfer.state.state, TransferState::Finished);
+            assert_eq!(std::fs::read(other)?, b"kept");
+            Ok(())
+        }.await;
+        std::fs::remove_dir_all(directory)?;
+        result
     }
 }

@@ -5,6 +5,7 @@ import { createPinia } from 'pinia'
 import './vue_lib/assets/main.postcss'
 
 import App from './App.vue'
+import { startWallpaperScheme } from './vue_lib/scheme'
 
 // Apply the persisted (or system) theme to <html> before mount, so the first
 // paint is already in the right theme instead of flashing light then dark.
@@ -16,6 +17,9 @@ import App from './App.vue'
 		document.documentElement.classList.toggle('dark', dark)
 	} catch { /* keep default light */ }
 })()
+
+// Follow the Caelestia wallpaper colours (falls back to the built-in palette).
+startWallpaperScheme()
 
 if (import.meta.env.DEV) {
 	devtools.connect('http://localhost', 8098)

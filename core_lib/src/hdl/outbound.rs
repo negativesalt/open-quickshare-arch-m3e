@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use bytes::Bytes;
+use futures::FutureExt;
 use hmac::{Hmac, KeyInit, Mac};
 use libaes::{AES_256_KEY_LEN, Cipher};
 use p256::ecdh::diffie_hellman;
@@ -16,16 +17,15 @@ use rand::RngExt;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::{Receiver, Sender};
 
-use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
-use super::{InnerState, TransferState};
+use super::info::{FileState, InternalFileInfo, TransferFile, TransferMetadata, TransferPayload, TransferPayloadKind};
+use super::{InnerState, TransferState, file_cancel_frame, inbound::read_frame_resumable};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
 use crate::location_nearby_connections::payload_transfer_frame::{
-    PacketType, PayloadChunk, PayloadHeader, payload_header,
+    PacketType, PayloadChunk, PayloadHeader, control_message, payload_header,
 };
 use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
@@ -158,6 +158,7 @@ pub enum OutboundPayload {
 pub struct OutboundRequest<S = TcpStream> {
     endpoint_id: [u8; 4],
     socket: S,
+    rx_buf: Vec<u8>,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
@@ -214,6 +215,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         Self {
             endpoint_id,
             socket,
+            rx_buf: Vec::new(),
             state: InnerState {
                 id,
                 server_seq: 0,
@@ -224,6 +226,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     source: Some(rdi),
                     destination: None,
                     saved_paths: None,
+                    skipped_empty_files: 0,
+                    file_states: Vec::new(),
                     payload_kind: TransferPayloadKind::Files,
                     payload: Some(TransferPayload::Files(files.to_vec())),
                     id: Default::default(),
@@ -257,62 +261,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         self.mediums = mediums;
     }
 
-    pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        // Buffer for the 4-byte length
-        let mut length_buf = [0u8; 4];
-
-        tokio::select! {
-            i = self.receiver.recv() => {
-                match i {
-                    Ok(channel_msg) => {
-                        if channel_msg.id != self.state.id {
-                            return Ok(());
-                        }
-
-                        if let channel::Message::Lib { action }  = &channel_msg.msg {
-                            debug!("outbound: got: {:?}", channel_msg);
-                            match action {
-                                TransferAction::TransferCancel => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Cancelled;
-                                        },
-                                        true,
-                                    ).await;
-                                    self.disconnection().await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
-                    }
+    async fn handle_action(&mut self, message: ChannelMessage) -> anyhow::Result<()> {
+        if message.id != self.state.id {
+            return Ok(());
+        }
+        let channel::Message::Lib { action } = message.msg else { return Ok(()); };
+        match action {
+            TransferAction::TransferCancel => {
+                self.update_state(|state| state.state = TransferState::Cancelled, true).await;
+                self.disconnection().await?;
+                Err(anyhow!(crate::errors::AppError::NotAnError))
+            }
+            TransferAction::FileCancel(id) if self.state.state == TransferState::SendingFiles => {
+                if let Some(file) = self.state.cancel_file(id) {
+                    self.encrypt_and_send(&file_cancel_frame(&file)).await?;
+                    self.update_state(|_| {}, true).await;
                 }
-            },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 
-                self._handle(length_buf).await?
+    pub async fn handle(&mut self) -> anyhow::Result<()> {
+        tokio::select! {
+            message = self.receiver.recv() => {
+                if let Ok(message) = message { self.handle_action(message).await?; }
+            }
+            frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
+                self.handle_frame(frame?).await?;
             }
         }
-
         Ok(())
     }
 
-    pub async fn _handle(&mut self, length_buf: [u8; 4]) -> Result<(), anyhow::Error> {
-        let msg_length = u32::from_be_bytes(length_buf) as usize;
-        // Ensure the message length is not unreasonably big to avoid allocation attacks
-        if msg_length > SANE_FRAME_LENGTH as usize {
-            error!("Message length too big");
-            return Err(anyhow!("value"));
-        }
-
-        // Allocate buffer for the actual message and read it
-        let mut frame_data = vec![0u8; msg_length];
-        stream_read_exact(&mut self.socket, &mut frame_data).await?;
-
+    async fn handle_frame(&mut self, frame_data: Vec<u8>) -> anyhow::Result<()> {
         let current_state = &self.state;
         // Now determine what will be the request type based on current state
         match current_state.state {
@@ -382,13 +365,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         let medium_metadata = match meta_exp.as_deref() {
             Some("plain") => None,
             Some("norole") => Some(location_nearby_connections::MediumMetadata {
-                supports_5_ghz: Some(true),
+                supports_5_ghz: Some(crate::hdl::local_supports_5ghz()),
                 ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
                 ap_frequency: Some(-1),
                 ..Default::default()
             }),
             _ => Some(location_nearby_connections::MediumMetadata {
-                supports_5_ghz: Some(true),
+                supports_5_ghz: Some(crate::hdl::local_supports_5ghz()),
                 ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
                 ap_frequency: Some(-1),
                 medium_role: Some(location_nearby_connections::MediumRole {
@@ -690,6 +673,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     .payload_header
                     .as_ref()
                     .ok_or_else(|| anyhow!("Missing required fields"))?;
+                if payload_transfer.packet_type() != PacketType::Data {
+                    if header.r#type() == payload_header::PayloadType::File
+                        && payload_transfer.control_message.as_ref().is_some_and(|ctrl| {
+                            ctrl.event() == control_message::EventType::PayloadCanceled
+                        })
+                        && self.state.cancel_file(header.id()).is_some()
+                    {
+                        self.update_state(|_| {}, true).await;
+                    }
+                    return Ok(());
+                }
                 let chunk = payload_transfer
                     .payload_chunk
                     .as_ref()
@@ -751,14 +745,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                trace!("Sending keepalive");
-                self.send_keepalive(true).await?;
+                // Like Nearby's EndpointManager: answer pings only, never acks.
+                if !v1_frame.keep_alive.as_ref().is_some_and(|k| k.ack()) {
+                    trace!("Sending keepalive");
+                    self.send_keepalive(true).await?;
+                }
+            }
+            location_nearby_connections::v1_frame::FrameType::Disconnection => {
+                if self.state.state != TransferState::Finished {
+                    info!("Receiver closed the transfer in {:?}", self.state.state);
+                    self.update_state(|e| e.state = TransferState::Disconnected, true).await;
+                }
+                return Err(anyhow!(crate::errors::AppError::NotAnError));
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
                 // The phone can start the upgrade negotiation while our state
                 // machine is still mid-handshake; stash it for the upgrade wait.
                 debug!("Stashing a BWU frame that arrived mid-handshake");
                 self.pending_bwu = Some(offline.clone());
+            }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry => {
+                debug!("Ignoring BandwidthUpgradeRetry frame");
             }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
@@ -862,12 +869,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         &mut self,
         v1_frame: &sharing_nearby::V1Frame,
     ) -> Result<(), anyhow::Error> {
-        if v1_frame.paired_key_result.is_none() {
-            return Err(anyhow!("Missing required fields"));
-        }
+        let result = v1_frame
+            .paired_key_result
+            .as_ref()
+            .ok_or_else(|| anyhow!("Missing paired key result"))?;
+        info!("Receiver paired key result: {:?}", result.status());
 
         let mut file_metadata: Vec<FileMetadata> = vec![];
         let mut transferred_files: HashMap<i64, InternalFileInfo> = HashMap::new();
+        let mut shareable_paths = Vec::new();
+        let mut skipped_empty_files = 0;
+        let android = self.peer_os
+            == Some(location_nearby_connections::os_info::OsType::Android as i32);
         let mut total_to_send = 0;
         // TODO - Handle sending Text
         match &self.payload {
@@ -893,6 +906,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             continue;
                         }
                     };
+                    // Android Quick Share implementations can close the entire
+                    // offer when it includes an empty file. Keep those files
+                    // local and report the omission to the sender.
+                    if android && fmetadata.size() == 0 {
+                        skipped_empty_files += 1;
+                        continue;
+                    }
 
                     let ftype = mime_guess::from_path(path)
                         .first_or_octet_stream()
@@ -910,7 +930,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         file_metadata::Type::Unknown
                     };
 
-                    info!("File type to send: {}", ftype);
                     let fname = path
                         .file_name()
                         .ok_or_else(|| anyhow!("Failed to get file_name for {f}"))?;
@@ -921,7 +940,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         payload_id: Some(
                             rand::rng().random::<i64>().unsigned_abs() as i64 & i64::MAX,
                         ),
-                        name: Some(fname.to_os_string().into_string().unwrap()),
+                        name: Some(fname.to_string_lossy().into_owned()),
+                        // A missing parent folder means the root destination.
+                        // Avoid spending two bytes per flat file in the BYTES
+                        // payload on receivers with the legacy 32 KiB limit.
+                        parent_folder: None,
                         size: Some(fmetadata.size() as i64),
                         mime_type: Some(ftype),
                         r#type: Some(meta_type.into()),
@@ -933,10 +956,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         id: Some(rand::rng().random::<i64>().unsigned_abs() as i64 & i64::MAX),
                         ..Default::default()
                     };
-                    info!(
-                        "introduction attachment: id={:?} payload_id={:?} name={:?} size={:?} mime={:?}",
-                        fmeta.id, fmeta.payload_id, fmeta.name, fmeta.size, fmeta.mime_type
-                    );
                     transferred_files.insert(
                         fmeta.payload_id(),
                         InternalFileInfo {
@@ -948,21 +967,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         },
                     );
                     file_metadata.push(fmeta);
+                    shareable_paths.push(f.clone());
                     total_to_send += fmetadata.size();
                 }
             }
         }
 
+        if file_metadata.is_empty() && skipped_empty_files == 0 {
+            return Err(anyhow!("No selected files could be opened"));
+        }
+        let file_count = file_metadata.len();
+        let file_states = file_metadata.iter().map(|file| TransferFile {
+            id: file.payload_id(),
+            name: file.name().to_owned(),
+            state: FileState::Pending,
+        }).collect();
         self.update_state(
             |e| {
                 if let Some(tmd) = e.transfer_metadata.as_mut() {
                     tmd.total_bytes = total_to_send;
+                    tmd.payload = Some(TransferPayload::Files(shareable_paths));
+                    tmd.skipped_empty_files = skipped_empty_files;
+                    tmd.file_states = file_states;
                 }
                 e.transferred_files = transferred_files;
             },
             false,
         )
         .await;
+        if skipped_empty_files > 0 {
+            info!("Left {skipped_empty_files} empty files on this device for Android Quick Share");
+        }
+        if file_count == 0 {
+            self.update_state(|e| e.state = TransferState::Rejected, true).await;
+            self.disconnection().await?;
+            return Err(anyhow!(crate::errors::AppError::NotAnError));
+        }
 
         let introduction = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
@@ -970,20 +1010,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 r#type: Some(sharing_nearby::v1_frame::FrameType::Introduction.into()),
                 introduction: Some(IntroductionFrame {
                     file_metadata,
+                    start_transfer: Some(true),
+                    use_case: Some(sharing_nearby::introduction_frame::SharingUseCase::NearbyShare.into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             }),
         };
 
+        info!(
+            "Sending introduction for {file_count} files, {total_to_send} file bytes ({} control bytes)",
+            introduction.encoded_len(),
+        );
         self.send_encrypted_frame(&introduction).await?;
 
-        // Consent is mutual in the sharing layer: real senders (Android and
-        // Windows alike) follow the INTRODUCTION with their own
-        // Response(ACCEPT). Android receivers don't miss it, but Windows
-        // waits for the sender's accept before leaving "Connecting…" — and
-        // reports "Can't complete transfer" without it even after saving the
-        // whole payload.
+        // The Nearby sender waits for the receiver's response after the
+        // introduction. Preserve the existing Windows compatibility reply
+        // only for peers that identified themselves as Windows.
+        if self.peer_os != Some(location_nearby_connections::os_info::OsType::Windows as i32) {
+            return Ok(());
+        }
         let sender_accept = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
             v1: Some(sharing_nearby::V1Frame {
@@ -1056,14 +1102,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     /// client_seq), and return the OfflineFrame without dispatching to the
     /// payload state machine.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let mut len_buf = [0u8; 4];
-        stream_read_exact(&mut self.socket, &mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-        if msg_len == 0 || msg_len > SANE_FRAME_LENGTH as usize {
-            return Err(anyhow!("bad frame length {msg_len}"));
-        }
-        let mut data = vec![0u8; msg_len];
-        stream_read_exact(&mut self.socket, &mut data).await?;
+        let data = read_frame_resumable(&mut self.socket, &mut self.rx_buf).await?;
         if self.plaintext_channel {
             return Ok(OfflineFrame::decode(&*data)?);
         }
@@ -1138,7 +1177,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         // LAN, we connect to it) or an UPGRADE_PATH_REQUEST (no shared LAN —
         // the phone asks US to host; the Quick Share for Windows path).
         let mut deadline = tokio::time::Instant::now() + BWU_OFFER_TIMEOUT;
-        let (ip, port) = loop {
+        let mut failed_lan = false;
+        let mut declined_empty = 0u8;
+        loop {
             let offline = if let Some(stashed) = self.pending_bwu.take() {
                 stashed
             } else {
@@ -1162,10 +1203,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 // KeepAlive or other in-band frame while waiting; ack pings so
                 // the peer's keepalive timer doesn't kill the session, then
                 // keep waiting.
-                if offline.v1.as_ref().map(|v| v.r#type())
-                    == Some(location_nearby_connections::v1_frame::FrameType::KeepAlive)
-                {
-                    let _ = self.send_keepalive(true).await;
+                if let Some(v1) = offline.v1.as_ref() {
+                    use location_nearby_connections::v1_frame::FrameType;
+                    if v1.r#type() == FrameType::KeepAlive
+                        && v1.keep_alive.as_ref().is_some_and(|ping| !ping.ack())
+                    {
+                        self.send_keepalive(true).await?;
+                    }
+                    if v1.r#type() == FrameType::Disconnection {
+                        return Ok(false);
+                    }
                 }
                 continue;
             };
@@ -1177,16 +1224,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     let medium = upi.map(|u| u.medium());
                     match medium {
                         Some(UpMedium::WifiLan) => {
-                            if let Some(w) = upi.and_then(|u| u.wifi_lan_socket.as_ref()) {
-                                let ipb = w.ip_address();
-                                if ipb.len() == 4 {
-                                    let ip =
-                                        std::net::Ipv4Addr::new(ipb[0], ipb[1], ipb[2], ipb[3]);
-                                    break (ip, w.wifi_port() as u16);
+                            let socket = upi.and_then(|u| u.wifi_lan_socket.as_ref()).and_then(|w| {
+                                let bytes: [u8; 4] = w.ip_address().try_into().ok()?;
+                                let port = u16::try_from(w.wifi_port()).ok().filter(|p| *p != 0)?;
+                                Some((std::net::Ipv4Addr::from(bytes), port))
+                            });
+                            if let Some((ip, port)) = socket {
+                                info!("BWU(send): phone offered WIFI_LAN at {ip}:{port}; connecting");
+                                if let Ok(Ok(tcp)) = tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    tokio::net::TcpStream::connect((ip, port)),
+                                ).await {
+                                    return self.finish_upgrade_over(tcp).await;
                                 }
                             }
-                            info!("BWU(send): WIFI_LAN offer had no usable socket; staying on BLE");
-                            return Ok(false);
+
+                            // Tell the receiver which route failed so it can offer
+                            // another medium, instead of cancelling a big send
+                            // when the devices' Wi-Fi networks are different.
+                            if failed_lan {
+                                return Ok(false);
+                            }
+                            failed_lan = true;
+                            info!("BWU(send): phone's LAN socket unavailable; requesting another offer");
+                            let failure = location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo {
+                                medium: Some(UpMedium::WifiLan.into()),
+                                ..Default::default()
+                            };
+                            self.encrypt_and_send(&Self::bwu_frame(
+                                EventType::UpgradeFailure,
+                                Some(failure),
+                                None,
+                            )).await?;
+                            deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
                         }
                         Some(UpMedium::WifiDirect) | Some(UpMedium::WifiHotspot) => {
                             // LAN-preference dance: a phone sitting on its
@@ -1256,12 +1326,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 );
                                 return Ok(false);
                             };
+                            if ssid.trim().is_empty() || password.is_empty() {
+                                let offer_medium = medium.unwrap_or(UpMedium::WifiDirect);
+                                if declined_empty < 2 {
+                                    declined_empty += 1;
+                                    info!(
+                                        "BWU(send): {offer_medium:?} offer carried empty SSID/password; declining to request explicit credentials"
+                                    );
+                                    self.send_upgrade_failure(offer_medium).await;
+                                    deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
+                                    continue;
+                                }
+                                info!(
+                                    "BWU(send): {offer_medium:?} offer repeatedly lacked credentials; staying on BLE"
+                                );
+                                return Ok(false);
+                            }
                             info!(
                                 "BWU(send): phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq}); joining"
                             );
                             #[cfg(all(feature = "experimental", target_os = "linux"))]
                             return self
-                                .join_and_upgrade(&ssid, &password, &gateway, port as u16)
+                                .join_and_upgrade(
+                                    medium.unwrap_or(UpMedium::WifiHotspot),
+                                    &ssid,
+                                    &password,
+                                    &gateway,
+                                    port as u16,
+                                )
                                 .await;
                             #[cfg(not(all(feature = "experimental", target_os = "linux")))]
                             return Ok(false);
@@ -1285,17 +1377,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         .upgrade_path_info
                         .as_ref()
                         .and_then(|u| u.upgrade_path_request.as_ref());
-                    let has_wifi_direct = request
-                        .map(|r| r.mediums.iter().any(|m| *m == UpMedium::WifiDirect as i32))
-                        .unwrap_or(false);
                     let phone_role = request
                         .and_then(|r| r.medium_meta_data.as_ref())
                         .and_then(|m| m.medium_role.as_ref());
-                    info!(
-                        "BWU(send): phone requested a role switch (we host); wifi_direct={has_wifi_direct} phone_role={phone_role:?}"
-                    );
                     #[cfg(all(feature = "experimental", target_os = "linux"))]
-                    return self.host_wifi_upgrade(has_wifi_direct).await;
+                    {
+                        let supports = |medium| request.is_some_and(|r| {
+                            r.mediums.contains(&(medium as i32))
+                        });
+                        // NetworkManager starts a SoftAP, not a native P2P group.
+                        // Offer the matching Wi-Fi Hotspot medium first when the
+                        // phone's role negotiation allows it.
+                        let mut candidates = Vec::with_capacity(2);
+                        if supports(UpMedium::WifiHotspot)
+                            && phone_role.and_then(|r| r.support_wifi_hotspot_client) != Some(false)
+                        {
+                            candidates.push(UpMedium::WifiHotspot);
+                        }
+                        if supports(UpMedium::WifiDirect)
+                            && phone_role.and_then(|r| r.support_wifi_direct_group_client) != Some(false)
+                        {
+                            candidates.push(UpMedium::WifiDirect);
+                        }
+                        info!("BWU(send): phone requested hosting; compatible offers: {candidates:?}");
+                        if candidates.is_empty() {
+                            return Ok(false);
+                        }
+                        let peer_5ghz = request
+                            .and_then(|r| r.medium_meta_data.as_ref())
+                            .and_then(|m| m.supports_5_ghz)
+                            .unwrap_or(true);
+                        return self.host_wifi_upgrade(&candidates, peer_5ghz).await;
+                    }
                     #[cfg(not(all(feature = "experimental", target_os = "linux")))]
                     return Ok(false);
                 }
@@ -1303,23 +1416,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     debug!("BWU(send): awaiting offer, got event {other:?}");
                 }
             }
-        };
+        }
+    }
 
-        info!("BWU(send): phone offered WIFI_LAN at {ip}:{port}; connecting");
-        let tcp = match tokio::time::timeout(
-            Duration::from_secs(8),
-            tokio::net::TcpStream::connect((ip, port)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            _ => {
-                warn!("BWU(send): couldn't reach the phone's Wi-Fi socket; staying on BLE");
-                return Ok(false);
-            }
+    async fn send_upgrade_failure(&mut self, medium: Medium) {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            EventType, UpgradePathInfo,
         };
-
-        self.finish_upgrade_over(tcp).await
+        let failure = UpgradePathInfo {
+            medium: Some(medium.into()),
+            ..Default::default()
+        };
+        let _ = self
+            .encrypt_and_send(&Self::bwu_frame(
+                EventType::UpgradeFailure,
+                Some(failure),
+                None,
+            ))
+            .await;
     }
 
     /// Join the phone-hosted Wi-Fi network, connect to its gateway and run the
@@ -1328,6 +1442,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     async fn join_and_upgrade(
         &mut self,
+        medium: Medium,
         ssid: &str,
         password: &str,
         gateway: &str,
@@ -1337,6 +1452,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             Ok(g) => g,
             Err(e) => {
                 warn!("BWU(send): couldn't join '{ssid}' ({e}); staying on BLE");
+                self.send_upgrade_failure(medium).await;
                 return Ok(false);
             }
         };
@@ -1344,6 +1460,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             Ok(ip) => ip,
             Err(_) => {
                 warn!("BWU(send): unusable gateway '{gateway}'; staying on BLE");
+                drop(guard);
+                self.send_upgrade_failure(medium).await;
                 return Ok(false);
             }
         };
@@ -1362,13 +1480,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 }
                 _ => {
                     warn!("BWU(send): couldn't reach {gw}:{port} on '{ssid}'; staying on BLE");
+                    drop(guard);
+                    self.send_upgrade_failure(medium).await;
                     return Ok(false);
                 }
             }
         };
         info!("BWU(send): connected to the phone at {gw}:{port} over '{ssid}'");
-        self.join_guard = Some(guard);
-        self.finish_upgrade_over(tcp).await
+        match self.finish_upgrade_over(tcp).await {
+            Ok(true) => {
+                self.join_guard = Some(guard);
+                Ok(true)
+            }
+            Ok(false) => {
+                drop(guard);
+                self.send_upgrade_failure(medium).await;
+                Ok(false)
+            }
+            Err(e) => {
+                drop(guard);
+                Err(e)
+            }
+        }
     }
 
     /// Close out the prior (BLE) channel before swapping sockets: send our
@@ -1467,13 +1600,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         );
         send_plain_frame(&mut tcp, &intro.encode_to_vec()).await?;
         // The ack is best-effort (only sent if the phone set supports_client_introduction_ack).
-        let _ = tokio::time::timeout(Duration::from_secs(3), read_plain_frame(&mut tcp)).await;
+        if let Ok(Err(e)) =
+            tokio::time::timeout(Duration::from_secs(3), read_plain_frame(&mut tcp)).await
+        {
+            return Err(e);
+        }
 
         // Drain the BLE channel: our LAST_WRITE, then respond to the phone's
         // control frames until it is safe to close the prior channel.
         self.drain_prior_channel().await?;
 
         if self.socket.upgrade_to_tcp(tcp) {
+            self.rx_buf.clear();
             if self.bwu_offer_disables_encryption {
                 self.plaintext_channel = true;
                 info!("BWU(send): new channel is unencrypted (phone's choice; the link is WPA2)");
@@ -1491,25 +1629,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     /// swap the socket. Mirror of Quick Share for Windows when sender and
     /// receiver share no LAN. The hotspot lives until the transfer ends.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
-    async fn host_wifi_upgrade(&mut self, wifi_direct: bool) -> Result<bool, anyhow::Error> {
+    async fn host_wifi_upgrade(
+        &mut self,
+        candidates: &[Medium],
+        peer_5ghz: bool,
+    ) -> Result<bool, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
-            Medium as UpMedium, WifiDirectCredentials, WifiHotspotCredentials,
+            WifiDirectCredentials, WifiHotspotCredentials,
         };
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             EventType, UpgradePathInfo,
         };
+        use location_nearby_connections::v1_frame::FrameType;
 
-        let medium = if wifi_direct {
-            UpMedium::WifiDirect
-        } else {
-            UpMedium::WifiHotspot
-        };
-        let guard = match crate::hdl::start_hotspot().await {
+        let Some(&first_medium) = candidates.first() else { return Ok(false) };
+        let guard = match crate::hdl::start_hotspot(peer_5ghz).await {
             Ok(g) => g,
             Err(e) => {
                 warn!("BWU(send): couldn't host a hotspot ({e}); staying on BLE");
                 let failure = UpgradePathInfo {
-                    medium: Some(medium.into()),
+                    medium: Some(first_medium.into()),
                     ..Default::default()
                 };
                 let _ = self
@@ -1525,75 +1664,86 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         let listener =
             tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await?;
         let port = listener.local_addr()?.port();
-        info!(
-            "BWU(send): hosting '{}' as {:?} (gateway {}:{port}); waiting for the phone to join",
-            guard.ssid, medium, guard.gateway
-        );
+        let mut connected = None;
+        for &medium in candidates {
+            info!(
+                "BWU(send): offering hosted network '{}' as {medium:?} (gateway {}:{port})",
+                guard.ssid, guard.gateway
+            );
+            let mut offer = UpgradePathInfo {
+                medium: Some(medium.into()),
+                supports_client_introduction_ack: Some(true),
+                ..Default::default()
+            };
+            if medium == Medium::WifiDirect {
+                offer.wifi_direct_credentials = Some(WifiDirectCredentials {
+                    ssid: Some(guard.ssid.clone()),
+                    password: Some(guard.password.clone()),
+                    port: Some(port as i32),
+                    frequency: Some(guard.frequency),
+                    gateway: Some(guard.gateway.to_string()),
+                });
+            } else {
+                offer.wifi_hotspot_credentials = Some(WifiHotspotCredentials {
+                    ssid: Some(guard.ssid.clone()),
+                    password: Some(guard.password.clone()),
+                    port: Some(port as i32),
+                    gateway: Some(guard.gateway.to_string()),
+                    frequency: Some(guard.frequency),
+                });
+            }
+            self.encrypt_and_send(&Self::bwu_frame(
+                EventType::UpgradePathAvailable,
+                Some(offer),
+                None,
+            ))
+            .await?;
 
-        let mut info = UpgradePathInfo {
-            medium: Some(medium.into()),
-            supports_client_introduction_ack: Some(true),
-            ..Default::default()
-        };
-        if wifi_direct {
-            info.wifi_direct_credentials = Some(WifiDirectCredentials {
-                ssid: Some(guard.ssid.clone()),
-                password: Some(guard.password.clone()),
-                port: Some(port as i32),
-                frequency: Some(guard.frequency),
-                gateway: Some(guard.gateway.to_string()),
-            });
-        } else {
-            info.wifi_hotspot_credentials = Some(WifiHotspotCredentials {
-                ssid: Some(guard.ssid.clone()),
-                password: Some(guard.password.clone()),
-                port: Some(port as i32),
-                gateway: Some(guard.gateway.to_string()),
-                frequency: Some(guard.frequency),
-            });
-        }
-        self.encrypt_and_send(&Self::bwu_frame(
-            EventType::UpgradePathAvailable,
-            Some(info),
-            None,
-        ))
-        .await?;
-
-        // The phone enables its Wi-Fi radio, joins our network, gets DHCP, then
-        // connects — allow generously, while staying responsive on BLE.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-        let mut tcp = loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((s, peer)) => {
-                        info!("BWU(send): phone joined our network and connected from {peer}");
-                        break s;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, peer) = accepted?;
+                        info!("BWU(send): phone connected via hosted {medium:?} from {peer}");
+                        connected = Some(socket);
+                        break;
                     }
-                    Err(e) => {
-                        warn!("BWU(send): accept on the hosted network failed ({e}); staying on BLE");
+                    frame = self.read_encrypted_offline_frame() => {
+                        let offline = frame?;
+                        let Some(v1) = offline.v1.as_ref() else { continue };
+                        if v1.r#type() == FrameType::KeepAlive {
+                            if v1.keep_alive.as_ref().is_some_and(|f| !f.ack()) {
+                                self.send_keepalive(true).await?;
+                            }
+                        } else if v1.r#type() == FrameType::BandwidthUpgradeNegotiation
+                            && v1.bandwidth_upgrade_negotiation.as_ref().is_some_and(|frame| {
+                                frame.event_type() == EventType::UpgradeFailure
+                                    && frame.upgrade_path_info.as_ref().is_none_or(|path| {
+                                        path.medium.is_none() || path.medium() == medium
+                                    })
+                            })
+                        {
+                            warn!("BWU(send): phone rejected hosted {medium:?}");
+                            break;
+                        } else if v1.r#type() == FrameType::Disconnection {
+                            return Ok(false);
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        warn!("BWU(send): phone did not connect to hosted {medium:?}");
                         return Ok(false);
                     }
-                },
-                frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
-                    let event = offline.v1.as_ref()
-                        .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
-                        .map(|b| b.event_type());
-                    if event == Some(EventType::UpgradeFailure) {
-                        warn!("BWU(send): phone couldn't join our network (UPGRADE_FAILURE); staying on BLE");
-                        return Ok(false);
-                    }
-                    debug!("BWU(send): while hosting, got event {event:?}");
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    warn!("BWU(send): phone never joined our hosted network; staying on BLE");
-                    return Ok(false);
                 }
             }
-        };
+            if connected.is_some() {
+                break;
+            }
+        }
+        let Some(mut tcp) = connected else { return Ok(false) };
 
         // Plaintext CLIENT_INTRODUCTION from the phone → our ACK.
-        let intro = read_plain_frame(&mut tcp).await?;
+        let _ = tcp.set_nodelay(true);
+        let intro = tokio::time::timeout(Duration::from_secs(6), read_plain_frame(&mut tcp)).await??;
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU(send): hosted-channel intro frame type={:?}",
@@ -1606,6 +1756,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         self.drain_prior_channel().await?;
 
         if self.socket.upgrade_to_tcp(tcp) {
+            self.rx_buf.clear();
             self.hotspot_guard = Some(guard);
             info!("BWU(send): upgraded to our hosted Wi-Fi; payload continues over TCP");
             Ok(true)
@@ -1648,18 +1799,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 // A payload that fits over BLE skips the upgrade outright: a
                 // multi-second Wi-Fi Direct join (which also drops this machine
                 // off its own network) is never worth it for a few bytes.
-                let upgraded = if self.socket.is_low_bandwidth() && total <= BLE_SEND_MAX_BYTES {
+                let upgraded = if self.socket.is_low_bandwidth() && total <= crate::hdl::PREFER_WIFI_ABOVE_BYTES as i64 {
                     info!("BWU(send): {total}-byte payload stays on BLE; skipping Wi-Fi upgrade");
                     false
+                } else if !self.socket.is_low_bandwidth() {
+                    false
                 } else {
-                    match self.try_wifi_upgrade_client().await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warn!("BWU(send): upgrade attempt errored ({e}); staying on BLE");
-                            false
+                    // Like Nearby's BwuManager, give the receiver more chances
+                    // to offer Wi-Fi (it retries the upgrade itself after a
+                    // few seconds) before giving up.
+                    let mut upgraded = false;
+                    for attempt in 1..=3u8 {
+                        match self.try_wifi_upgrade_client().await {
+                            Ok(true) => {
+                                upgraded = true;
+                                break;
+                            }
+                            Ok(false) => info!("BWU(send): Wi-Fi attempt {attempt}/3 did not connect"),
+                            Err(e) => {
+                                warn!("BWU(send): Wi-Fi attempt {attempt}/3 errored ({e})");
+                                break;
+                            }
                         }
                     }
+                    upgraded
                 };
+
+                // Wi-Fi only: never stream file data over Bluetooth.
+                if !upgraded && self.socket.is_low_bandwidth() && total > 0 {
+                    warn!("Wi-Fi connection to the receiver could not be set up; cancelling (Bluetooth is not used for file data)");
+                    self.update_state(|e| e.state = TransferState::Cancelled, true).await;
+                    self.disconnection().await?;
+                    return Err(anyhow!(crate::errors::AppError::NotAnError));
+                }
 
                 // If we're still on a pure-BLE link, a large payload would stall
                 // then get dropped by the phone. Refuse it up front with guidance.
@@ -1677,7 +1849,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 }
 
                 // TODO - Handle sending Text
-                let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+                let ids: Vec<i64> = self.state.transfer_metadata.as_ref()
+                    .map(|meta| meta.file_states.iter().map(|file| file.id).collect())
+                    .unwrap_or_default();
                 info!("We are sending: {:?}", ids);
                 let mut ids_iter = ids.into_iter();
 
@@ -1695,12 +1869,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     WIFI_PAYLOAD_CHUNK
                 };
 
+                let transport = if self.socket.is_low_bandwidth() { "Bluetooth" } else { "Wi-Fi/TCP" };
+                let transfer_started = tokio::time::Instant::now();
+                info!("Sending {total} bytes over {transport}");
+
                 // Loop through all files
                 loop {
                     let current = match ids_iter.next() {
                         Some(i) => i,
                         None => {
-                            info!("All files have been transferred");
+                            let result = self.state.file_result();
+                            if result == TransferState::Cancelled {
+                                self.update_state(|state| state.state = result, true).await;
+                                self.disconnection().await?;
+                                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                            }
+                            let total = self.state.transfer_metadata.as_ref().map_or(0, |meta| meta.ack_bytes);
+                            info!("All remaining files have been transferred");
                             // Let the RECEIVER hang up first. Windows finalizes the share
                             // after the payload completes, and a DISCONNECTION frame from
                             // us in that window makes it abort with "Can't complete
@@ -1714,6 +1899,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             // still sit in our socket's send queue. Start the grace
                             // only once the phone's TCP stack has everything.
                             self.wait_until_sent().await;
+                            let seconds = transfer_started.elapsed().as_secs_f64();
+                            if seconds > 0.0 {
+                                info!(
+                                    "Payload sent over {transport}: {total} bytes in {seconds:.2}s ({:.2} MiB/s)",
+                                    total as f64 / (1024.0 * 1024.0 * seconds)
+                                );
+                            }
                             let peer_closed =
                                 self.wait_for_peer_close(Duration::from_secs(15)).await;
                             if !peer_closed {
@@ -1758,99 +1950,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         }
                     };
 
-                    // Loop until we reached end of file
+                    let mut chunk_index = 0;
                     loop {
-                        // Since this task's runtime is blocked with the outer loop,
-                        // OutboundRequest::handle() will not be called again.
-                        // Thus, we need to check for cancellation here.
-                        match self.receiver.try_recv() {
-                            Ok(channel_msg) => {
-                                if channel_msg.id == self.state.id {
-                                    // TODO: if-let chains will be available in 1.88
-                                    if let channel::Message::Lib { action } = &channel_msg.msg {
-                                        debug!("outbound: got: {:?}", channel_msg);
-                                        match action {
-                                            TransferAction::TransferCancel => {
-                                                self.update_state(
-                                                    |e| {
-                                                        e.state = TransferState::Cancelled;
-                                                    },
-                                                    true,
-                                                )
-                                                .await;
-                                                self.disconnection().await?;
-                                                return Err(anyhow!(
-                                                    crate::errors::AppError::NotAnError
-                                                ));
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                match e {
-                                    TryRecvError::Empty => {}
-                                    e => {
-                                        error!("inbound: channel error: {}", e)
-                                    }
-                                };
-                            }
+                        while let Ok(message) = self.receiver.try_recv() {
+                            self.handle_action(message).await?;
+                        }
+                        // A peer can cancel a payload or send a keep-alive while
+                        // we are writing. A partial reply stays in rx_buf.
+                        if let Some(frame) = read_frame_resumable(&mut self.socket, &mut self.rx_buf).now_or_never() {
+                            Box::pin(self.handle_frame(frame?)).await?;
+                        }
+
+                        let Some(file) = self.state.transferred_files.get(&current) else {
+                            break;
                         };
-
-                        // Workaround to limit scope of the immutable borrow on self
-                        let (curr_state, buffer, bytes_read) = {
-                            let curr_state = match self.state.transferred_files.get(&current) {
-                                Some(s) => s,
-                                None => break,
-                            };
-
-                            trace!("> Currently sending {:?}", curr_state.file_url);
-                            if curr_state.bytes_transferred == curr_state.total_size {
-                                debug!("File {current} finished");
-                                self.update_state(
-                                    |e| {
-                                        e.transferred_files.remove(&current);
-                                    },
-                                    false,
-                                )
-                                .await;
-                                break;
-                            }
-
-                            if curr_state.file.is_none() {
-                                warn!("File {current} is none");
-                                break;
-                            }
-
-                            let mut buffer = vec![0u8; payload_buf_len];
-                            let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
-
-                            (
-                                InternalFileInfo {
-                                    payload_id: curr_state.payload_id,
-                                    file_url: curr_state.file_url.clone(),
-                                    bytes_transferred: curr_state.bytes_transferred,
-                                    total_size: curr_state.total_size,
-                                    file: None,
-                                },
-                                buffer,
-                                bytes_read,
-                            )
-                        };
-
-                        trace!(
-                            "> File ready: {bytes_read} bytes, left to send: {} at offset: {}",
-                            curr_state.total_size - curr_state.bytes_transferred,
-                            curr_state.bytes_transferred
-                        );
+                        let offset = file.bytes_transferred;
+                        let total_size = file.total_size;
+                        let last_chunk = offset == total_size;
+                        let mut body = None;
+                        let mut bytes_read = 0;
+                        if !last_chunk {
+                            let mut input = file
+                                .file
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("Missing open payload file"))?;
+                            let read_size = (total_size - offset).min(payload_buf_len as i64) as usize;
+                            let mut buffer = vec![0; read_size];
+                            bytes_read = input.read(&mut buffer)?;
+                            anyhow::ensure!(bytes_read > 0, "A selected file shrank during transfer");
+                            buffer.truncate(bytes_read);
+                            body = Some(buffer);
+                        }
 
                         let payload_header = PayloadHeader {
                             id: Some(current),
                             r#type: Some(payload_header::PayloadType::File.into()),
-                            total_size: Some(curr_state.total_size),
+                            total_size: Some(total_size),
                             is_sensitive: Some(false),
-                            file_name: curr_state
+                            file_name: file
                                 .file_url
                                 .file_name()
                                 .map(|name| name.to_string_lossy().into_owned()),
@@ -1859,8 +1996,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             ..Default::default()
                         };
 
-                        let mut body = buffer;
-                        body.truncate(bytes_read);
                         let wrapper = location_nearby_connections::OfflineFrame {
 							version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
 							v1: Some(location_nearby_connections::V1Frame {
@@ -1870,16 +2005,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 								payload_transfer: Some(PayloadTransferFrame {
 									packet_type: Some(PacketType::Data.into()),
 									payload_chunk: Some(PayloadChunk {
-										offset: Some(curr_state.bytes_transferred),
-										flags: Some(0),
-										body: Some(body),
-										// Sequential chunk index — some receivers
-										// (Windows) reassemble by index, not offset.
-										index: Some((curr_state.bytes_transferred
-											/ payload_buf_len as i64) as i32),
+										offset: Some(offset),
+										flags: Some(i32::from(last_chunk)),
+										body: body.or(Some(vec![])),
+										index: Some(chunk_index),
 										..Default::default()
 									}),
-									payload_header: Some(payload_header.clone()),
+									payload_header: Some(payload_header),
 									..Default::default()
 								}),
 								..Default::default()
@@ -1889,8 +2021,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         tokio::time::timeout(CHUNK_WRITE_TIMEOUT, self.encrypt_and_send(&wrapper))
                             .await
                             .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
-                        let file_done = curr_state.bytes_transferred + bytes_read as i64
-                            >= curr_state.total_size;
+                        // Every file sends a final chunk. For a zero-byte file
+                        // it is also the first chunk, at offset and index zero.
+                        if last_chunk {
+                            self.state.transferred_files.remove(&current);
+                            self.update_state(|state| state.set_file_state(current, FileState::Complete), true).await;
+                            break;
+                        }
+                        chunk_index += 1;
+                        let file_done = offset + bytes_read as i64 == total_size;
                         let now = tokio::time::Instant::now();
                         let should_emit = file_done
                             || self
@@ -1912,49 +2051,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             should_emit,
                         )
                         .await;
-
-                        // If we just sent the last bytes of the file, mark it as finished
-                        if curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size
-                        {
-                            debug!(
-                                "File {current} finished, curr offset: {} over total: {}",
-                                curr_state.bytes_transferred + bytes_read as i64,
-                                curr_state.total_size
-                            );
-
-                            let wrapper = location_nearby_connections::OfflineFrame {
-								version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-								v1: Some(location_nearby_connections::V1Frame {
-									r#type: Some(
-										location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
-									),
-									payload_transfer: Some(PayloadTransferFrame {
-										packet_type: Some(PacketType::Data.into()),
-										payload_chunk: Some(PayloadChunk {
-											offset: Some(curr_state.total_size),
-											flags: Some(1), // lastChunk
-											body: Some(vec![]),
-											index: Some(((curr_state.total_size
-												+ payload_buf_len as i64
-												- 1) / payload_buf_len as i64)
-												as i32),
-											..Default::default()
-										}),
-										payload_header: Some(payload_header),
-										..Default::default()
-									}),
-									..Default::default()
-								}),
-							};
-
-                            tokio::time::timeout(
-                                CHUNK_WRITE_TIMEOUT,
-                                self.encrypt_and_send(&wrapper),
-                            )
-                            .await
-                            .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
-                            break;
-                        }
                     }
                 }
             }
@@ -2377,5 +2473,100 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+#[cfg(test)]
+mod empty_file_tests {
+    use super::*;
+
+    impl WifiUpgradable for tokio::io::DuplexStream {
+        fn is_low_bandwidth(&self) -> bool {
+            false
+        }
+
+        fn upgrade_to_tcp(&mut self, _tcp: TcpStream) -> bool {
+            false
+        }
+    }
+
+    struct TestDirectory(std::path::PathBuf);
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn android_offers_nonempty_files_and_leaves_empty_originals_intact() -> anyhow::Result<()>
+    {
+        use location_nearby_connections::os_info::OsType;
+
+        let directory =
+            std::env::temp_dir().join(format!("quickshare-empty-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&directory)?;
+        let directory = TestDirectory(directory);
+        let empty_path = directory.0.join("empty.png");
+        let content_path = directory.0.join("content.txt");
+        std::fs::write(&empty_path, [])?;
+        std::fs::write(&content_path, b"test")?;
+        let empty = empty_path.to_string_lossy().into_owned();
+        let content = content_path.to_string_lossy().into_owned();
+        let verified = sharing_nearby::V1Frame {
+            paired_key_result: Some(sharing_nearby::PairedKeyResultFrame {
+                status: Some(paired_key_result_frame::Status::Unable.into()),
+            }),
+            ..Default::default()
+        };
+
+        for (os, selected, expected, skipped) in [
+            (
+                OsType::Android,
+                vec![empty.clone(), content.clone()],
+                vec![content.clone()],
+                1,
+            ),
+            (OsType::Android, vec![empty.clone()], vec![], 1),
+            (
+                OsType::Linux,
+                vec![empty.clone(), content.clone()],
+                vec![empty, content],
+                0,
+            ),
+        ] {
+            let (socket, _peer) = tokio::io::duplex(4096);
+            let (sender, _receiver) = tokio::sync::broadcast::channel(4);
+            let mut transfer = OutboundRequest::new(
+                *b"test",
+                socket,
+                "test".into(),
+                sender,
+                OutboundPayload::Files(selected),
+                RemoteDeviceInfo {
+                    device_type: DeviceType::Unknown,
+                    name: "Test receiver".into(),
+                },
+            );
+            transfer.peer_os = Some(os as i32);
+            transfer.plaintext_channel = true;
+            let result = transfer.process_paired_key_result(&verified).await;
+            if expected.is_empty() {
+                assert_eq!(transfer.state.state, TransferState::Rejected);
+                assert!(result.is_err());
+            } else {
+                result?;
+            }
+            assert_eq!(transfer.state.transferred_files.len(), expected.len());
+            let metadata = transfer.state.transfer_metadata.unwrap();
+            assert_eq!(metadata.skipped_empty_files, skipped);
+            let Some(TransferPayload::Files(offered)) = metadata.payload else {
+                panic!("Expected file metadata");
+            };
+            assert_eq!(offered, expected);
+        }
+        assert_eq!(std::fs::metadata(empty_path)?.len(), 0);
+        assert_eq!(std::fs::read(content_path)?, b"test");
+        Ok(())
     }
 }

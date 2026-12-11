@@ -52,6 +52,8 @@ impl MDnsServer {
         let service_info = Self::build_service(endpoint_id, service_port, DeviceType::Laptop)?;
 
         let daemon = ServiceDaemon::new()?;
+        daemon.disable_interface("CloudflareWARP")?;
+        daemon.disable_interface("lo")?;
         // Advertise only the addresses the TCP listener is bound to; the
         // daemon tracks interface changes itself.
         if let Some(targets) = bind_targets() {

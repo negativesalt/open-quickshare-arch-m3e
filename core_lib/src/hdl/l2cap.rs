@@ -570,7 +570,7 @@ async fn run_inbound(
     tcp_port: u16,
     local_eid: Option<[u8; 4]>,
 ) {
-    let mut ir = InboundRequest::new(socket, "ble-l2cap".to_string(), sender);
+    let mut ir = InboundRequest::new(socket, format!("ble-l2cap-{:016x}", rand::random::<u64>()), sender);
     ir.set_bwu_tcp_port(tcp_port);
     if let Some(eid) = local_eid {
         ir.set_local_endpoint_id(eid);
@@ -579,12 +579,15 @@ async fn run_inbound(
         if let Err(e) = ir.handle().await {
             if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
                 debug!("{INNER_NAME}: inbound ended: {e}");
+                ir.report_transport_closed().await;
             }
             break;
         }
         if ir.take_bwu_pending() || ir.bwu_retry_due() {
             if let Err(e) = ir.do_bwu().await {
-                warn!("{INNER_NAME}: BWU failed, staying on L2CAP: {e}");
+                if matches!(e.downcast_ref(), Some(AppError::NotAnError)) { break; }
+                warn!("{INNER_NAME}: Wi-Fi upgrade failed: {e}");
+                ir.schedule_bwu_retry();
             }
         }
     }

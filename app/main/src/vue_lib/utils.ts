@@ -1,10 +1,12 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, deviceNameKey, trustedKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, filemanagerMenuKey, stateToDisplay, terminalStates, visibilityKey, visibilityToNumber } from './types';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
+import type { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
-import { ChannelAction } from '@martichou/core_lib';
+import type { ChannelAction } from '@martichou/core_lib/bindings/ChannelAction';
 import { gt } from 'semver';
+import { applyThemeWithScheme } from './scheme';
 
 function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 	const ndisplayed = new Array<DisplayedItem>();
@@ -26,7 +28,8 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 		// TCP beats a BLE handshake plus upgrade dance — and if the Wi-Fi one
 		// goes stale (device left the network) its failed connect removes it,
 		// revealing the BLE card again.
-		const dupIdx = ndisplayed.findIndex((nel) => nel.endpoint && nel.name === card.name);
+		const dupIdx = ndisplayed.findIndex((nel) => nel.endpoint
+			&& nel.name === card.name && nel.deviceType === card.deviceType);
 		if (dupIdx !== -1) {
 			// Never swap the card's identity while a connection to it is in
 			// flight: the user's next click would fire a SECOND, parallel send
@@ -56,13 +59,16 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 				?? 'Unknown',
 			deviceType: el.meta?.source?.device_type ?? 'Unknown',
 			endpoint: false,
+			connecting: vm.connectingId === el.id,
 			outbound: el.rtype === 'Outbound',
 
 			state: el.state ?? undefined,
 			pin_code: el.meta?.pin_code ?? undefined,
 			destination: el.meta?.destination ?? undefined,
 			saved_paths: el.meta?.saved_paths ?? undefined,
+			skipped_empty_files: el.meta?.skipped_empty_files,
 			files: el.meta?.files ?? undefined,
+			file_states: el.meta?.file_states,
 			text_description: el.meta?.text_description ?? undefined,
 			text_payload: el.meta?.text_payload ?? undefined,
 			text_type: el.meta?.text_type ?? undefined,
@@ -155,52 +161,86 @@ async function invertVisibility(vm: TauriVM) {
 	return await vm.setVisibility(vm, 'Visible');
 }
 
-async function clearSending(vm: TauriVM, ) {
-	await vm.invoke('stop_discovery');
+async function clearSending(vm: TauriVM) {
 	vm.outboundPayload = undefined;
-	vm.discoveryRunning = false;
-	vm.endpointsInfo = [];
-	vm.connectingId = null;
+	await stopDiscoveryIfIdle(vm);
 }
 
-function removeRequest(vm: TauriVM, id: string) {
+async function stopDiscoveryIfIdle(vm: TauriVM) {
+	// A cleared selection can still have an active or retryable transfer.
+	if (!vm.discoveryRunning || vm.outboundPayload || vm.outboundAttempts.size) return;
+	vm.discoveryRunning = false;
+	vm.endpointsInfo = [];
+	await vm.invoke('stop_discovery');
+}
+
+async function removeRequest(vm: TauriVM, id: string) {
 	const idx = vm.requests.findIndex((el) => el.id === id);
 
 	if (idx !== -1) {
 		vm.requests.splice(idx, 1);
 	}
+	vm.outboundAttempts.delete(id);
+	await stopDiscoveryIfIdle(vm);
 }
 
-async function sendInfo(vm: TauriVM, eid: string) {
-	if (vm.outboundPayload === undefined) return;
+function hasActiveOutbound(vm: TauriVM): boolean {
+	return vm.requests.some((request) => request.rtype === 'Outbound' && !!request.state && !terminalStates.includes(request.state));
+}
 
-	// One outbound at a time: a second click while a connect/handshake is in
-	// flight launches a parallel session that wedges the phone's Nearby stack
-	// (drops right after paired-key until it recovers). connectingId clears
-	// on the transfer's first state event or its failure.
-	if (vm.connectingId !== null) return;
+function retryEndpoint(vm: TauriVM, id: string) {
+	const recipient = vm.outboundAttempts.get(id)?.recipient;
+	if (!recipient) return;
+	const live = vm.endpointsInfo.filter((endpoint) => endpoint.present);
+	const known = live.find((endpoint) => endpoint.id === recipient.id
+		|| (recipient.fullname && endpoint.fullname === recipient.fullname));
+	if (known) return known;
+	const matches = live.filter((endpoint) => recipient.name && endpoint.name === recipient.name && endpoint.rtype === recipient.rtype);
+	return matches.length === 1 ? matches[0] : undefined;
+}
 
-	const ei = vm.endpointsInfo.find((el) => el.id === eid);
-	if (!ei) return;
+async function sendInfo(vm: TauriVM, eid: string, payload: OutboundPayload | undefined, retryId?: string) {
+	if (!payload?.Files.length) return;
 
-	// A recipient discovered over Bluetooth carries a `ble_addr` instead of an
-	// ip/port; send it over BLE (the library dials and upgrades from there).
-	const isBle = !!(ei as any).ble_addr;
-	if (!isBle && (!ei.ip || !ei.port)) return;
+	if (vm.connectingId !== null || hasActiveOutbound(vm)) return;
 
-	const msg = {
+	const selected = vm.endpointsInfo.find((el) => el.id === eid && el.present);
+	if (!selected) return;
+	const sameDevice = vm.endpointsInfo.filter((el) => el.present
+		&& selected.name && el.name === selected.name && el.rtype === selected.rtype);
+	const wifi = sameDevice.filter((el) => !el.ble_addr && el.ip && el.port);
+	const bluetooth = sameDevice.filter((el) => el.ble_addr);
+	// Prefer a newly discovered Wi-Fi address even if the shown card was BLE.
+	// Do not switch to a different network entry when there are duplicate names.
+	const ei = selected.ble_addr && wifi.length === 1 ? wifi[0] : selected;
+	if (!ei.ble_addr && (!ei.ip || !ei.port)) return;
+
+	const original = { Files: [...payload.Files] };
+	const msg: SendInfo = {
 		id: ei.id,
 		name: ei.name ?? 'Unknown',
-		addr: (ei.ip && ei.port) ? (ei.ip + ":" + ei.port) : "",
-		ob: vm.outboundPayload,
-		ble: isBle,
-	} as SendInfo;
+		addr: ei.ip && ei.port ? `${ei.ip}:${ei.port}` : '',
+		ob: original,
+		ble: !!ei.ble_addr,
+		fallback_to_ble: !ei.ble_addr && wifi.length === 1 && bluetooth.length === 1,
+	};
 
 	// Immediate feedback: a BLE connect can take seconds (scan + dial), and a
 	// click with no visible reaction reads as a dead button.
+	const previousAttempt = vm.outboundAttempts.get(ei.id);
+	vm.outboundAttempts.set(ei.id, { recipient: ei, payload: original });
 	vm.connectingId = ei.id;
 
-	await vm.invoke('send_payload', { message: msg });
+	try {
+		await vm.invoke('send_payload', { message: msg });
+	} catch (error) {
+		vm.connectingId = null;
+		if (previousAttempt) vm.outboundAttempts.set(ei.id, previousAttempt);
+		else vm.outboundAttempts.delete(ei.id);
+		await stopDiscoveryIfIdle(vm);
+		throw error;
+	}
+	if (retryId && retryId !== ei.id) await removeRequest(vm, retryId);
 }
 
 // Devices whose incoming transfers are accepted without asking. Stored as a
@@ -224,11 +264,12 @@ async function removeTrusted(vm: TauriVM, name: string): Promise<string[]> {
 	return list;
 }
 
-async function sendCmd(vm: TauriVM, id: string, action: ChannelAction) {
+async function sendCmd(vm: TauriVM, id: string, action: ChannelAction, payloadId?: string) {
 	const cm: ChannelMessage = {
 		id: id,
 		direction: 'FrontToLib',
-		action: action,
+		action,
+		payload_id: payloadId,
 		meta: null,
 		state: null,
 		rtype: null,
@@ -287,13 +328,7 @@ async function getDeviceName(vm: TauriVM) {
 export type Theme = 'light' | 'dark' | 'system';
 
 function applyTheme(theme: Theme) {
-	let dark = theme === 'dark';
-	if (theme === 'system') {
-		try {
-			dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-		} catch { /* default light */ }
-	}
-	document.documentElement.classList.toggle('dark', dark);
+	applyThemeWithScheme(theme);
 }
 
 async function setTheme(vm: TauriVM, theme: Theme) {
@@ -342,7 +377,10 @@ export const utils = {
 	getVisibility,
 	invertVisibility,
 	clearSending,
+	stopDiscoveryIfIdle,
 	removeRequest,
+	hasActiveOutbound,
+	retryEndpoint,
 	sendInfo,
 	sendCmd,
 	blured,

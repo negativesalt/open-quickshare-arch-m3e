@@ -5,6 +5,7 @@ pub enum TransferAction {
     ConsentAccept,
     ConsentDecline,
     TransferCancel,
+    FileCancel(i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]

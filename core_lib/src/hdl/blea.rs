@@ -495,7 +495,7 @@ impl ReceiverAdvertiser {
     const REFRESH: Duration = Duration::from_secs(180);
     /// How often the held registration is checked against the adapter's
     /// active-instance count while idle.
-    const WATCH: Duration = Duration::from_secs(20);
+    const WATCH: Duration = Duration::from_secs(5);
     /// Hard cap on one RegisterAdvertisement round-trip. bluer's own D-Bus
     /// timeout is 120s, and a hung call parked the advertiser for good once --
     /// with zero instances on the air and no error logged.
@@ -594,7 +594,7 @@ impl ReceiverAdvertiser {
                         // restart, a Release we never saw) would otherwise go
                         // unnoticed -- the handles we hold don't know.
                         let live = self.adapter.active_advertising_instances().await.unwrap_or(0);
-                        if (live as usize) < handles.len() {
+                        if (live as usize) < handles.len() && !scanning_suppressed() {
                             warn!(
                                 "{RX_INNER_NAME}: only {live} advertising instance(s) on the adapter, expected {}; re-registering",
                                 handles.len()

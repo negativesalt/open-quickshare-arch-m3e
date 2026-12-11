@@ -423,7 +423,7 @@ async fn weave_session_inner(
     tokio::spawn(async move {
         let mut ir = InboundRequest::new(
             crate::hdl::MigratableStream::Ble(inbound_side),
-            "ble-weave".to_string(),
+            format!("ble-weave-{:016x}", rand::random::<u64>()),
             isender,
         );
         ir.set_bwu_tcp_port(tcp_port);
@@ -434,13 +434,16 @@ async fn weave_session_inner(
             if let Err(e) = ir.handle().await {
                 if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
                     debug!("{INNER_NAME}: weave inbound ended: {e}");
+                ir.report_transport_closed().await;
                 }
                 break;
             }
             // Once the encrypted connection is up, upgrade the payload to Wi-Fi.
             if ir.take_bwu_pending() || ir.bwu_retry_due() {
                 if let Err(e) = ir.do_bwu().await {
-                    warn!("{INNER_NAME}: BWU failed, staying on BLE: {e}");
+                    if matches!(e.downcast_ref(), Some(AppError::NotAnError)) { break; }
+                warn!("{INNER_NAME}: Wi-Fi upgrade failed: {e}");
+                ir.schedule_bwu_retry();
                 }
             }
         }

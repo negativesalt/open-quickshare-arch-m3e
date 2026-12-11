@@ -1,149 +1,113 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue';
 import { utils, useToastStore, ToastType } from '../vue_lib';
-import { PropType, ref, watchEffect } from 'vue';
-import { TauriVM } from '../vue_lib/helper/ParamsHelper';
+import type { TauriVM } from '../vue_lib/helper/ParamsHelper';
 
-const props = defineProps({
-	vm: {
-		type: Object as PropType<TauriVM>,
-		required: true
-	}
-});
-
+const props = defineProps<{ vm: TauriVM }>();
+const emit = defineEmits<{ close: [] }>();
+const dialog = ref<HTMLDialogElement>();
 const trusted = ref<string[]>([]);
-watchEffect(async () => {
-	if (props.vm.settingsOpen) trusted.value = await utils.getTrusted(props.vm);
-});
+const toastStore = useToastStore();
+
+watch(() => props.vm.settingsOpen, async (isOpen) => {
+	if (isOpen) {
+		dialog.value?.showModal();
+		trusted.value = await utils.getTrusted(props.vm);
+	} else {
+		dialog.value?.close();
+	}
+}, { flush: 'post' });
+
 async function dropTrusted(name: string) {
 	trusted.value = await utils.removeTrusted(props.vm, name);
 }
 
-const emit = defineEmits(['close']);
-
-const toastStore = useToastStore();
 async function toggleFileManagerMenu() {
 	const enable = !props.vm.filemanagerMenu;
 	try {
 		await utils.setFileManagerMenu(props.vm, enable);
-		toastStore.addToast(enable ? "Added to file manager menus" : "Removed from file manager menus", ToastType.Success);
-	} catch (e) {
-		toastStore.addToast(typeof e === 'string' ? e : "Couldn't update the file manager menus", ToastType.Error);
+		toastStore.addToast(enable ? 'Added to file manager menus' : 'Removed from file manager menus', ToastType.Success);
+	} catch (error) {
+		toastStore.addToast(typeof error === 'string' ? error : 'Could not update file manager menus.', ToastType.Error);
 	}
 }
 
-function openDownloadPicker() {
-	props.vm.dialogOpen({
-		title: "Select the destination for files",
-		directory: true,
-		multiple: false,
-	}).then(async (el) => {
-		if (el === null) {
-			return;
-		}
-
-		await utils.setDownloadPath(props.vm, el as string);
-	});
+async function openDownloadPicker() {
+	const folder = await props.vm.dialogOpen({ title: 'Choose where to save received files', directory: true, multiple: false });
+	if (typeof folder === 'string') await utils.setDownloadPath(props.vm, folder);
 }
 </script>
 
 <template>
-	<div v-if="vm.settingsOpen" class="absolute z-10 w-full h-full flex justify-center items-center bg-black bg-opacity-25">
-		<div class="bg-white dark:bg-neutral-800 rounded-xl shadow-xl p-4 w-[24rem] max-h-[85%] flex flex-col">
-			<div class="flex flex-row justify-between items-center shrink-0">
-				<h3 class="font-medium text-xl">
-					Settings
-				</h3>
-				<div class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out" @click="emit('close')">
-					Close
-				</div>
-			</div>
-			<div class="py-4 flex flex-col flex-1 min-h-0 overflow-y-auto">
-				<div class="form-control rounded-xl p-3">
-					<label class="flex flex-col items-start gap-1">
-						<span class="label-text">Device name</span>
-						<input
-							type="text" :value="vm.hostname" placeholder="Device name"
-							@change="(e) => utils.setDeviceName(vm, (e.target as HTMLInputElement).value)"
-							class="w-full bg-transparent border border-gray-500 border-opacity-20 rounded-lg px-2 py-1 text-sm focus:outline-none focus:border-green-400">
-						<span class="text-xs opacity-60">Shown to nearby devices. Applies fully after a restart.</span>
+	<dialog ref="dialog" class="share-settings" aria-labelledby="settings-title" @close="emit('close')">
+		<div class="settings-layout">
+			<header class="settings-heading">
+				<h2 id="settings-title">Settings</h2>
+				<button type="button" class="icon-button" autofocus aria-label="Close" title="Close" @click="dialog?.close()">
+					<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
+				</button>
+			</header>
+			<div class="settings-body no-scrollbar" tabindex="0" aria-label="Settings options">
+				<div class="settings-row">
+					<label class="grid">
+						<span class="section-label">Device name</span>
+						<input type="text" class="settings-input" :value="vm.hostname" @change="utils.setDeviceName(vm, ($event.target as HTMLInputElement).value)" />
+						<span class="setting-detail">Shown to nearby devices.</span>
 					</label>
 				</div>
-				<div class="form-control rounded-xl p-3">
-					<span class="label-text block">Appearance</span>
-					<span class="text-xs opacity-60 block mb-2">"System" follows your desktop's light/dark theme</span>
-					<div class="flex flex-row gap-1 bg-gray-500 bg-opacity-10 rounded-lg p-1">
-						<button
-							v-for="opt in (['system', 'light', 'dark'] as const)" :key="opt"
-							@click="utils.setTheme(vm, opt)"
-							class="flex-1 capitalize text-sm rounded-md py-1 transition duration-150 ease-in-out active:scale-95"
-							:class="vm.theme === opt ? 'bg-green-200 text-black' : 'hover:bg-gray-500 hover:bg-opacity-10'">
-							{{ opt }}
+				<div class="settings-row">
+					<p class="section-label">Appearance</p>
+					<div class="segmented" role="group" aria-label="Appearance">
+						<button v-for="theme in (['system', 'light', 'dark'] as const)" :key="theme"
+							type="button" class="segment" :aria-pressed="vm.theme === theme"
+							@click="utils.setTheme(vm, theme)">
+							<svg v-if="vm.theme === theme" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+							{{ theme }}
 						</button>
 					</div>
 				</div>
-				<div class="form-control rounded-xl p-3">
-					<span class="label-text block">Trusted devices</span>
-					<span class="text-xs opacity-60 block mb-2">
-						Transfers from these devices are accepted automatically — only trust devices you own
-					</span>
-					<p v-if="trusted.length === 0" class="text-xs opacity-40">
-						None yet — tick "Always accept from this device" on an incoming request.
-					</p>
-					<div v-for="t in trusted" :key="t" class="flex flex-row items-center justify-between text-sm py-1">
-						<span class="overflow-hidden text-ellipsis whitespace-nowrap">{{ t }}</span>
-						<button
-							class="px-2 rounded-md hover:bg-gray-500 hover:bg-opacity-10 active:scale-95 transition duration-150 ease-in-out"
-							@click="dropTrusted(t)">
-							✕
-						</button>
+				<div class="settings-row">
+					<p class="section-label">Trusted devices</p>
+					<p class="setting-detail">Their transfers are accepted automatically.</p>
+					<div v-for="name in trusted" :key="name" class="flex items-center justify-between gap-2 mt-2">
+						<span class="truncate text-sm" :title="name">{{ name }}</span>
+						<button type="button" class="share-button quiet" :aria-label="'Remove ' + name" @click="dropTrusted(name)">Remove</button>
 					</div>
+					<p v-if="!trusted.length" class="setting-detail mt-1">No trusted devices yet.</p>
 				</div>
-				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
-					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click="utils.setAutoStart(vm, !vm.autostart)">
-						<span class="flex flex-col">
-							<span class="label-text">Start on boot</span>
-							<span class="text-xs opacity-60">Launches Open QuickShare automatically when you log in</span>
-						</span>
-						<input type="checkbox" :checked="vm.autostart" class="checkbox focus:outline-none">
+				<div class="settings-row">
+					<label class="flex cursor-pointer items-center justify-between gap-4">
+						<span><span class="label-text">Launch at sign-in</span><span class="setting-detail">Start QuickShare when you sign in.</span></span>
+						<input type="checkbox" role="switch" class="md-switch" :checked="vm.autostart" @change="utils.setAutoStart(vm, ($event.target as HTMLInputElement).checked)" />
 					</label>
 				</div>
-				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
-					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click="utils.setRealClose(vm, !vm.realclose)">
-						<span class="flex flex-col">
-							<span class="label-text">Keep running on close</span>
-							<span class="text-xs opacity-60">Closing the window keeps sharing active in the system tray</span>
-						</span>
-						<input type="checkbox" :checked="!vm.realclose" class="checkbox focus:outline-none">
+				<div class="settings-row">
+					<label class="flex cursor-pointer items-center justify-between gap-4">
+						<span><span class="label-text">Keep running on close</span><span class="setting-detail">Closing the window keeps sharing active in the tray.</span></span>
+						<input type="checkbox" role="switch" class="md-switch" :checked="!vm.realclose" @change="utils.setRealClose(vm, !($event.target as HTMLInputElement).checked)" />
 					</label>
 				</div>
-				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
-					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click="utils.setStartMinimized(vm, !vm.startminimized)">
-						<span class="flex flex-col">
-							<span class="label-text">Start minimized</span>
-							<span class="text-xs opacity-60">Starts hidden in the system tray instead of opening the window</span>
-						</span>
-						<input type="checkbox" :checked="vm.startminimized" class="checkbox focus:outline-none">
+				<div class="settings-row">
+					<label class="flex cursor-pointer items-center justify-between gap-4">
+						<span><span class="label-text">Start minimized</span><span class="setting-detail">Open in the tray when the app starts.</span></span>
+						<input type="checkbox" role="switch" class="md-switch" :checked="vm.startminimized" @change="utils.setStartMinimized(vm, ($event.target as HTMLInputElement).checked)" />
 					</label>
 				</div>
-				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
-					<label class="cursor-pointer flex flex-row justify-between items-center gap-3" @click="toggleFileManagerMenu()">
-						<span class="flex flex-col">
-							<span class="label-text">"Send via Quick Share" in file managers</span>
-							<span class="text-xs opacity-60">Adds it to the right-click menu of files in Dolphin and Nautilus</span>
-						</span>
-						<input type="checkbox" :checked="vm.filemanagerMenu" class="checkbox focus:outline-none">
+				<div class="settings-row">
+					<label class="flex cursor-pointer items-center justify-between gap-4">
+						<span><span class="label-text">File manager menu</span><span class="setting-detail">Add “Send via Quick Share” in Dolphin and Nautilus.</span></span>
+						<input type="checkbox" role="switch" class="md-switch" :checked="vm.filemanagerMenu" @change="toggleFileManagerMenu" />
 					</label>
 				</div>
-				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
-					<label class="cursor-pointer flex flex-col items-start" @click="openDownloadPicker()">
-						<span class="label-text">Change download folder</span>
-						<span class="text-xs opacity-60">Where received files are saved</span>
-						<span class="overflow-hidden whitespace-nowrap text-ellipsis text-xs opacity-60 max-w-80">
-							> {{ vm.downloadPath ?? 'OS User\'s download folder' }}
-						</span>
-					</label>
+				<div class="settings-row flex flex-wrap items-center justify-between gap-3">
+					<div class="min-w-0">
+						<p class="label-text">Download folder</p>
+						<p class="setting-detail truncate" :title="vm.downloadPath">{{ vm.downloadPath ?? 'System Downloads folder' }}</p>
+					</div>
+					<button type="button" class="share-button tonal" @click="openDownloadPicker">Change folder</button>
 				</div>
+				<p v-if="vm.version" class="settings-version">Version {{ vm.version }}</p>
 			</div>
 		</div>
-	</div>
+	</dialog>
 </template>

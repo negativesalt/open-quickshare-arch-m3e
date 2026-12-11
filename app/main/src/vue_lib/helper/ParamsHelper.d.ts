@@ -1,12 +1,17 @@
 import { Store } from '@tauri-apps/plugin-store';
 import { UnlistenFn } from '@tauri-apps/api/event';
 
-import { ToDelete } from '../types';
+import { DisplayedItem, ToDelete } from '../types';
 
 import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
+
+export interface OutboundAttempt {
+    recipient: EndpointInfo;
+    payload: OutboundPayload;
+}
 
 export interface TauriVM {
 	store: Store;
@@ -17,6 +22,7 @@ export interface TauriVM {
     endpointsInfo: EndpointInfo[];
     toDelete: ToDelete[];
     outboundPayload: OutboundPayload | undefined;
+    outboundAttempts: Map<string, OutboundAttempt>;
     unlisten: Array<UnlistenFn>;
     version: string | null;
     autostart: boolean;
@@ -35,7 +41,6 @@ export interface TauriVM {
     invoke: (cmd: string, args?: InvokeArgs) => Promise<unknown>
     setVisibility: (vm: TauriVM, visibility: Visibility) => Promise<void>;
 
-    displayedIsEmpty: boolean;
     displayedItems: DisplayedItem[];
 
     // Remapped function for compatibility with Tauri v1 and v2

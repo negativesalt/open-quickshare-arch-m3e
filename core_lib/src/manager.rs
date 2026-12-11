@@ -11,11 +11,6 @@ use crate::utils::RemoteDeviceInfo;
 
 const INNER_NAME: &str = "TcpServer";
 
-/// Payloads at or below this ride BLE without a Wi-Fi upgrade (matches the
-/// send path's own pure-BLE size guard in `outbound.rs`).
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-const SMALL_SEND_BYTES: u64 = 1024 * 1024;
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SendInfo {
     pub id: String,
@@ -28,6 +23,10 @@ pub struct SendInfo {
     /// placeholder in this case. Ignored on non-Linux / non-experimental builds.
     #[serde(default)]
     pub ble: bool,
+    /// A currently discovered Bluetooth entry matches the selected Wi-Fi
+    /// entry. Use it only if TCP fails before the transfer starts.
+    #[serde(default)]
+    pub fallback_to_ble: bool,
 }
 
 pub struct TcpServer {
@@ -157,20 +156,28 @@ impl TcpServer {
         #[cfg(feature = "experimental")]
         let _scan_suppressor = crate::hdl::BleScanSuppressor::new();
 
-        debug!("{INNER_NAME}: Connecting to: {}", si.addr);
+        info!("{INNER_NAME}: connecting directly over TCP to {}", si.addr);
         // A stale mDNS endpoint (device left the network) otherwise spins for
         // the OS's full connect timeout (~40s) with the UI stuck on it.
-        let socket = tokio::time::timeout(
+        let socket = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            TcpStream::connect(si.addr.clone()),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "connect to {} timed out — the device may have left the network",
-                si.addr
-            )
-        })??;
+            TcpStream::connect(&si.addr),
+        ).await {
+            Ok(Ok(socket)) => socket,
+            result => {
+                let err = match result {
+                    Ok(Err(err)) => anyhow::Error::from(err),
+                    Err(_) => anyhow::anyhow!("connect to {} timed out", si.addr),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                if si.fallback_to_ble {
+                    info!("{INNER_NAME}: Wi-Fi route unavailable ({err}); trying Bluetooth");
+                    return self.connect_ble(ctk, si).await;
+                }
+                return Err(err);
+            }
+        };
         let _ = socket.set_nodelay(true);
 
         // Wrap in the migratable stream so a bandwidth upgrade can swap the
@@ -179,6 +186,7 @@ impl TcpServer {
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         let socket = crate::hdl::MigratableStream::Tcp(socket);
 
+        let report_id = si.id.clone();
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             socket,
@@ -196,7 +204,7 @@ impl TcpServer {
         // Send UKEY init
         or.send_ukey2_client_init().await?;
 
-        self.drive_outbound(ctk, or, si.addr).await;
+        self.drive_outbound(ctk, or, report_id).await;
         Ok(())
     }
 
@@ -205,7 +213,7 @@ impl TcpServer {
     /// drives the same outbound handshake over the L2CAP-backed stream.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     async fn connect_ble(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
-        use crate::hdl::{dial, scan_once};
+        use crate::hdl::{dial, dial_rfcomm, scan_once};
         use std::time::Duration;
 
         debug!("{INNER_NAME}: BLE send to {:?}", si.name);
@@ -226,6 +234,7 @@ impl TcpServer {
         // address is dead -- the very same address often connects on the
         // next, settled attempt.
         let mut tried: Vec<bluer::Address> = Vec::new();
+        let mut tried_classic = std::collections::HashSet::new();
         let mut connected = None;
         let mut last_err: Option<anyhow::Error> = None;
         for round in 1..=3u8 {
@@ -268,6 +277,22 @@ impl TcpServer {
                     );
                     tried.push(target.addr);
                     last_err = Some(e);
+                    // The phone can advertise both methods. A working LE
+                    // socket alone does not mean the app answered its setup.
+                    // Try the advertised Classic service once before retrying LE.
+                    if let Some(mac) = target.bt_mac.filter(|mac| {
+                        target.psm.is_some() && tried_classic.insert(*mac)
+                    }) {
+                        info!("{INNER_NAME}: trying receiver's advertised Classic Bluetooth service");
+                        match tokio::time::timeout(Duration::from_secs(12), dial_rfcomm(mac)).await {
+                            Ok(Ok(stream)) => {
+                                connected = Some((stream, target.rdi));
+                                break;
+                            }
+                            Ok(Err(err)) => warn!("{INNER_NAME}: Classic Bluetooth unavailable: {err}"),
+                            Err(_) => warn!("{INNER_NAME}: Classic Bluetooth fallback timed out"),
+                        }
+                    }
                 }
             }
         }
@@ -297,23 +322,22 @@ impl TcpServer {
             si.ob,
             rdi,
         );
-        if total_bytes <= SMALL_SEND_BYTES {
+        if total_bytes <= crate::hdl::PREFER_WIFI_ABOVE_BYTES {
             // Bluetooth/BLE_L2CAP only: the phone (advertiser) has no Wi-Fi
             // medium in common with us, so it never offers an upgrade.
             info!("{INNER_NAME}: {total_bytes}-byte payload; Bluetooth only, no Wi-Fi upgrade");
             or.set_mediums(if is_rfcomm { vec![2] } else { vec![10] });
         } else if is_rfcomm {
             // Connected over Classic Bluetooth RFCOMM (2): advertise WIFI_LAN (5),
-            // WIFI_DIRECT (8), WIFI_HOTSPOT (3), and BLUETOOTH (2) so the phone
-            // upgrades to 5 GHz Wi-Fi Hotspot / Direct or shared LAN.
-            or.set_mediums(vec![5, 8, 3, 2]);
+            // WIFI_HOTSPOT (3), and BLUETOOTH (2). Omit WIFI_DIRECT (8) because
+            // Android phones leave WifiDirect SSID/password empty for Windows peers
+            // and fall back to WIFI_HOTSPOT with explicit credentials instead.
+            or.set_mediums(vec![5, 3, 2]);
         } else {
-            // Advertise WIFI_LAN (5) + WIFI_DIRECT (8) + WIFI_HOTSPOT (3) +
-            // BLE_L2CAP (10). The phone (advertiser) picks the best and offers it:
-            // same LAN → WIFI_LAN (we connect to its ip:port); no shared LAN →
-            // WIFI_DIRECT (it hosts its own group, we join it). Either way the
-            // payload leaves BLE for Wi-Fi speed.
-            or.set_mediums(vec![5, 8, 3, 10]);
+            // Advertise WIFI_LAN (5) + WIFI_HOTSPOT (3) + BLE_L2CAP (10).
+            // Omit WIFI_DIRECT (8) so the phone either picks WIFI_LAN (same LAN)
+            // or WIFI_HOTSPOT (phone hosts an AP with explicit SSID/password).
+            or.set_mediums(vec![5, 3, 10]);
         }
 
         or.send_connection_request().await?;

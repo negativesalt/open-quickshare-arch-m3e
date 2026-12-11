@@ -252,6 +252,7 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
     let addrs = get_if_addrs().ok()?;
     let mut fallback: Option<[u8; 4]> = None;
     for ia in addrs {
+        if ia.name == "CloudflareWARP" || ia.name == "lo" { continue; }
         if let std::net::IpAddr::V4(v4) = ia.ip() {
             if v4.is_loopback() || v4.is_link_local() {
                 continue;
@@ -273,27 +274,24 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
 /// address can reach us over the local network (used to pick the
 /// bandwidth-upgrade path).
 pub fn same_subnet(remote: [u8; 4]) -> bool {
-    let Ok(addrs) = get_if_addrs() else {
-        return false;
-    };
+    listen_ipv4_for(remote).is_some()
+}
+
+pub fn listen_ipv4_for(remote: [u8; 4]) -> Option<[u8; 4]> {
+    let addrs = get_if_addrs().ok()?;
     let scope = crate::listen::listen_addrs();
-    let r = u32::from(Ipv4Addr::from(remote));
-    for ia in addrs {
-        if let IfAddr::V4(v4) = &ia.addr {
-            if v4.ip.is_loopback() || v4.ip.is_link_local() {
-                continue;
-            }
-            if scope.as_ref().is_some_and(|s| !s.contains(&v4.ip)) {
-                continue;
-            }
-            let ip = u32::from(v4.ip);
-            let mask = u32::from(v4.netmask);
-            if mask != 0 && (ip & mask) == (r & mask) {
-                return true;
-            }
+    let remote = u32::from(Ipv4Addr::from(remote));
+    addrs.into_iter().find_map(|interface| {
+        let IfAddr::V4(address) = interface.addr else { return None; };
+        if interface.name == "CloudflareWARP" || address.ip.is_loopback()
+            || address.ip.is_link_local()
+            || scope.as_ref().is_some_and(|addresses| !addresses.contains(&address.ip))
+        {
+            return None;
         }
-    }
-    false
+        let mask = u32::from(address.netmask);
+        (mask != 0 && (u32::from(address.ip) & mask) == (remote & mask)).then(|| address.ip.octets())
+    })
 }
 
 pub fn is_not_self_ip(ip_address: &Ipv4Addr) -> bool {

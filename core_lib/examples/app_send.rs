@@ -172,6 +172,7 @@ async fn main() -> Result<(), anyhow::Error> {
             },
             ob: OutboundPayload::Files(vec![f.clone()]),
             ble: is_ble,
+            fallback_to_ble: false,
         };
         let sid = si.id.clone();
         info!("sending through the app engine: {:?}", si);
