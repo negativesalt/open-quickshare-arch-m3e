@@ -144,14 +144,15 @@ svg { fill: currentColor; }
     background: var(--md-surface);
 }
 
-/* Header: its own solid tile */
+/* Header: pixel-aligned to the inner width of .share-layout (max 1216px, 12px inset) */
 .share-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
+    width: min(calc(100% - 24px), 1216px);
     min-height: 72px;
-    margin: 12px 12px 0;
+    margin: 12px auto 0;
     padding: 8px 16px 8px 20px;
     border: 1px solid var(--md-outline-variant);
     border-radius: 36px;
@@ -159,6 +160,7 @@ svg { fill: currentColor; }
     color: var(--md-on-surface);
 }
 .share-brand, .header-actions, .selection-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.share-brand { flex: 1 1 auto; }
 .header-actions { flex-shrink: 0; gap: 8px; }
 .share-brand img { flex-shrink: 0; border-radius: 12px; }
 .share-brand h1 { font-size: 24px; line-height: 30px; font-weight: 650; letter-spacing: -.2px; }
@@ -175,8 +177,8 @@ svg { fill: currentColor; }
     margin-inline: auto;
 }
 .share-sidebar, .share-main { min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
-.share-sidebar { display: flex; flex-direction: column; gap: 12px; padding: 3px; }
-.share-main { display: flex; flex-direction: column; gap: 24px; padding: 3px; }
+.share-sidebar { display: flex; flex-direction: column; gap: 12px; padding: 0; }
+.share-main { display: flex; flex-direction: column; gap: 16px; padding: 0; }
 
 /* --- Cards ------------------------------------------------------------------ */
 .selection-panel, .visibility-panel, .share-card {
@@ -189,8 +191,9 @@ svg { fill: currentColor; }
 
 .selection-panel {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 14px;
-    border-radius: 36px;
+    border-radius: 28px;
     background: var(--md-surface-high);
     border: 2px dashed var(--md-outline);
     transition: background-color 200ms var(--md-ease), border-color 200ms var(--md-ease), transform 200ms var(--md-ease);
@@ -226,7 +229,8 @@ svg { fill: currentColor; }
     background: var(--md-surface-highest);
     color: var(--md-on-surface);
 }
-.selection-controls { display: grid; gap: 8px; }
+.selection-controls { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.selection-controls .share-button { width: 100%; }
 
 .visibility-panel { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .visibility-panel p { margin-top: 2px; }
@@ -292,16 +296,17 @@ svg { fill: currentColor; }
 .icon-button.tonal { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
 .icon-button:active { border-radius: 14px; transform: scale(.92); }
 
-/* Connected button group (appearance): the selected button morphs to a pill */
-.segmented { display: inline-flex; gap: 2px; }
+/* Connected button group (appearance): equal-width thirds that never jump on selection */
+.segmented { display: flex; width: 100%; gap: 2px; }
 .segment {
+    flex: 1 1 0;
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    height: 48px;
-    min-width: 92px;
-    padding: 0 18px;
+    gap: 6px;
+    height: 44px;
+    padding: 0 12px;
     border: 0;
     border-radius: 10px;
     background: var(--md-secondary-container);
@@ -346,7 +351,7 @@ svg { fill: currentColor; }
 }
 .md-switch:active::before { width: 28px; height: 28px; left: 2px; }
 .md-switch:checked, .md-switch[aria-checked="true"] { background: var(--md-primary); border-color: var(--md-primary); }
-.md-switch:checked::before, .md-switch[aria-checked="true"]::before { left: 24px; width: 24px; height: 24px; background: var(--md-on-primary); }
+.md-switch:checked::before, .md-switch[aria-checked="true"]::before { left: 22px; width: 24px; height: 24px; background: var(--md-on-primary); }
 .md-switch:checked:active::before, .md-switch[aria-checked="true"]:active::before { left: 20px; width: 28px; height: 28px; }
 .md-switch:disabled { opacity: .38; cursor: default; }
 
@@ -357,8 +362,8 @@ svg { fill: currentColor; }
     position: relative;
     width: 18px;
     height: 18px;
-    margin: 11px;
-    border-radius: 2px;
+    margin: 0;
+    border-radius: 4px;
     border: 2px solid var(--md-on-surface-variant);
     cursor: pointer;
     transition: background-color 150ms var(--md-ease), border-color 150ms var(--md-ease);
@@ -379,7 +384,8 @@ svg { fill: currentColor; }
 .md-check:checked::after { transform: rotate(45deg) scale(1); }
 
 /* --- Sections / device list --------------------------------------------------- */
-.share-section { min-width: 0; display: grid; gap: 12px; }
+.share-section { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
+.share-section:has(> .empty-panel) { flex: 1; grid-template-rows: auto minmax(0, 1fr); align-content: stretch; }
 .section-heading h2 { font-size: 26px; line-height: 32px; font-weight: 650; letter-spacing: -.3px; }
 .section-heading p { margin-top: 2px; font-size: 14px; line-height: 20px; letter-spacing: .25px; }
 
@@ -413,7 +419,7 @@ svg { fill: currentColor; }
     gap: 20px;
     min-height: 220px;
     border: 1px solid var(--md-outline-variant);
-    border-radius: 40px;
+    border-radius: 28px;
     background: var(--md-surface-high);
     padding: 24px;
     text-align: center;
@@ -432,7 +438,7 @@ svg { fill: currentColor; }
 .empty-panel p { color: var(--md-on-surface-variant); font-size: 14px; line-height: 20px; margin-top: 4px; }
 
 /* --- Transfer card -------------------------------------------------------------- */
-.transfer-card { padding: 16px; display: grid; gap: 12px; }
+.transfer-card { padding: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .transfer-header { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .transfer-heading { flex: 1 1 120px; min-width: 0; }
 .transfer-heading h3 { font-size: 18px; line-height: 24px; font-weight: 650; letter-spacing: .15px; }
@@ -510,11 +516,11 @@ svg { fill: currentColor; }
 .file-row-state, .file-cancel-note { color: var(--md-on-surface-variant); font-size: 12px; line-height: 16px; }
 .file-row-state { flex: none; }
 .file-cancel-note { padding: 0 10px 4px; }
-.file-action { flex: none; padding: 3px 5px; color: var(--md-error); border-radius: 8px; font-size: 12px; line-height: 18px; }
+.file-action { flex: none; padding: 4px 8px; color: var(--md-error); border-radius: 8px; font-size: 12px; line-height: 18px; white-space: nowrap; cursor: pointer; }
 .file-action:hover { background: var(--md-error-container); color: var(--md-on-error-container); }
 .file-action:focus-visible { outline-offset: -2px; }
 
-.trust-option { display: flex; gap: 0; align-items: center; cursor: pointer; font-size: 14px; line-height: 20px; margin: -8px 0 -4px -11px; }
+.trust-option { display: flex; gap: 10px; align-items: center; cursor: pointer; font-size: 14px; line-height: 20px; margin: 0; }
 
 /* --- Settings dialog ------------------------------------------------------------- */
 .share-settings {
@@ -522,7 +528,7 @@ svg { fill: currentColor; }
     max-height: calc(100% - 32px);
     margin: auto;
     border: 0;
-    border-radius: 36px;
+    border-radius: 28px;
     background: var(--md-surface-high);
     color: var(--md-on-surface);
     padding: 0;
@@ -547,19 +553,19 @@ svg { fill: currentColor; }
 .settings-row .section-label { display: block; margin-bottom: 8px; color: var(--md-primary); font-size: 14px; font-weight: 500; letter-spacing: .1px; }
 .settings-input {
     width: 100%;
-    height: 56px;
+    height: 48px;
     margin-block: 6px;
-    padding: 0 16px;
-    font-size: 16px;
-    letter-spacing: .5px;
-    border-radius: 4px;
+    padding: 0 14px;
+    font-size: 15px;
+    letter-spacing: .25px;
+    border-radius: 12px;
     border: 1px solid var(--md-outline);
     background: transparent;
     color: var(--md-on-surface);
     transition: border-color 150ms var(--md-ease);
 }
 .settings-input:hover { border-color: var(--md-on-surface); }
-.settings-input:focus { outline: 0; border: 2px solid var(--md-primary); padding: 0 15px; }
+.settings-input:focus { outline: 0; border: 2px solid var(--md-primary); padding: 0 13px; }
 .settings-version { color: var(--md-on-surface-variant); font-size: 12px; line-height: 16px; letter-spacing: .4px; margin-block-start: 8px; }
 
 /* --- Snackbar ---------------------------------------------------------------------- */
@@ -586,7 +592,7 @@ svg { fill: currentColor; }
 
 /* --- Responsive ----------------------------------------------------------------------- */
 @media (max-width: 700px) {
-    .share-header { min-height: 56px; margin: 8px 8px 0; padding: 4px 8px 4px 12px; }
+    .share-header { width: calc(100% - 16px); min-height: 56px; margin: 8px auto 0; padding: 6px 10px 6px 14px; }
     .share-header .share-brand img { width: 34px; height: 34px; }
     .share-brand h1 { font-size: 20px; line-height: 24px; }
     .share-layout { grid-template-columns: 168px minmax(0, 1fr); gap: 8px; padding: 8px; }
@@ -639,10 +645,11 @@ svg { fill: currentColor; }
 .wavy-progress {
     --wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 12'%3E%3Cpath d='M0 6Q10 0 20 6T40 6' fill='none' stroke='black' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E");
     display: grid;
-    grid-template-columns: calc(var(--p, 0) * 1%) minmax(0, 1fr);
+    grid-template-columns: minmax(0, calc(var(--p, 0) * 1%)) minmax(0, 1fr);
     column-gap: 6px;
     align-items: center;
     height: 14px;
+    overflow: hidden;
     transition: grid-template-columns 200ms linear;
 }
 .wavy-active {

@@ -99,12 +99,12 @@ async function openDownloadPicker() {
 						<input type="checkbox" role="switch" class="md-switch" :checked="vm.filemanagerMenu" @change="toggleFileManagerMenu" />
 					</label>
 				</div>
-				<div class="settings-row flex flex-wrap items-center justify-between gap-3">
-					<div class="min-w-0">
+				<div class="settings-row flex items-center justify-between gap-3">
+					<div class="flex-1 min-w-0">
 						<p class="label-text">Download folder</p>
 						<p class="setting-detail truncate" :title="vm.downloadPath">{{ vm.downloadPath ?? 'System Downloads folder' }}</p>
 					</div>
-					<button type="button" class="share-button tonal" @click="openDownloadPicker">Change folder</button>
+					<button type="button" class="share-button tonal shrink-0" @click="openDownloadPicker">Change folder</button>
 				</div>
 				<p v-if="vm.version" class="settings-version">Version {{ vm.version }}</p>
 			</div>
