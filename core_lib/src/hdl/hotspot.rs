@@ -44,7 +44,7 @@ fn restore_prior_connection(con_name: &str, prior: Option<&str>) {
         .output();
     if let Some(prior) = prior {
         let _ = std::process::Command::new("nmcli")
-            .args(["connection", "up", prior])
+            .args(["--wait", "5", "connection", "up", prior])
             .output();
     }
 }

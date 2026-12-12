@@ -143,11 +143,6 @@ impl TcpServer {
 
     /// To be called inside a separate task if we want to handle concurrency
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
-        #[cfg(all(feature = "experimental", target_os = "linux"))]
-        if si.ble {
-            return self.connect_ble(ctk, si).await;
-        }
-
         // Pause BLE recipient scanning while transferring over Wi-Fi so combo
         // Wi-Fi+BT adapters (e.g. Intel BE200/AX210) don't suffer BT/Wi-Fi
         // coexistence TX stalls every scan cycle.
@@ -155,6 +150,31 @@ impl TcpServer {
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         #[cfg(feature = "experimental")]
         let _scan_suppressor = crate::hdl::BleScanSuppressor::new();
+
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if si.ble {
+            // Prefer a live LAN mDNS endpoint over ble:// whenever both are
+            // resolved for the same device (even if the user clicked the BLE card).
+            if let Some(lan_addr) = crate::hdl::live_lan_endpoint(&si.name) {
+                info!(
+                    "{INNER_NAME}: preferring live LAN endpoint {lan_addr} over {} for {:?}",
+                    si.id, si.name
+                );
+                if let Ok(Ok(socket)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(1200),
+                    TcpStream::connect(&lan_addr),
+                )
+                .await
+                {
+                    return self.run_outbound_tcp(ctk, socket, si).await;
+                }
+                crate::hdl::evict_lan_endpoint(&lan_addr);
+                info!("{INNER_NAME}: live LAN {lan_addr} unavailable; falling back to BLE");
+            }
+            drop(_scan_suppressor);
+            drop(_disc_suppressor);
+            return self.connect_ble(ctk, si).await;
+        }
 
         info!("{INNER_NAME}: connecting directly over TCP to {}", si.addr);
         // A stale mDNS endpoint (device left the network) otherwise spins for
@@ -173,11 +193,22 @@ impl TcpServer {
                 #[cfg(all(feature = "experimental", target_os = "linux"))]
                 if si.fallback_to_ble {
                     info!("{INNER_NAME}: Wi-Fi route unavailable ({err}); trying Bluetooth");
+                    drop(_scan_suppressor);
+                    drop(_disc_suppressor);
                     return self.connect_ble(ctk, si).await;
                 }
                 return Err(err);
             }
         };
+        self.run_outbound_tcp(ctk, socket, si).await
+    }
+
+    async fn run_outbound_tcp(
+        &self,
+        ctk: CancellationToken,
+        socket: TcpStream,
+        si: SendInfo,
+    ) -> Result<(), anyhow::Error> {
         let _ = socket.set_nodelay(true);
 
         // Wrap in the migratable stream so a bandwidth upgrade can swap the
@@ -213,7 +244,10 @@ impl TcpServer {
     /// drives the same outbound handshake over the L2CAP-backed stream.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     async fn connect_ble(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
-        use crate::hdl::{dial, dial_rfcomm, scan_once};
+        use crate::hdl::{
+            dial, dial_rfcomm, invalidate_cached_target, recent_rfcomm_target,
+            remove_stale_bluez_device, scan_once,
+        };
         use std::time::Duration;
 
         debug!("{INNER_NAME}: BLE send to {:?}", si.name);
@@ -226,25 +260,43 @@ impl TcpServer {
         let _disc_suppressor = crate::hdl::BleDiscoverySuppressor::new();
         let _suppressor = crate::hdl::BleScanSuppressor::new();
 
-        // The phone rotates its LE address (and PSM) every few minutes, and a
-        // scan can still surface the pre-rotation address from BlueZ's cache.
-        // A failed dial retries with a fresh scan. Addresses that already
-        // failed are deprioritized but NOT banned: a dial failure is usually
-        // transient (BlueZ mid-wind-down after the scan), not proof the
-        // address is dead -- the very same address often connects on the
-        // next, settled attempt.
         let mut tried: Vec<bluer::Address> = Vec::new();
         let mut tried_classic = std::collections::HashSet::new();
         let mut connected = None;
         let mut last_err: Option<anyhow::Error> = None;
-        for round in 1..=3u8 {
-            if round > 1 {
-                // Give BlueZ time to wind the previous discovery/dial down --
-                // starting a new scan immediately fails with "operation
-                // already in progress".
-                tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // Fast path: if discovery just saw this RFCOMM-only device (static BR/EDR
+        // MAC, no rotating L2CAP PSM), dial RFCOMM directly without burning a scan.
+        if let Some((recent, mac)) =
+            recent_rfcomm_target(&si.name).and_then(|r| r.bt_mac.map(|m| (r, m)))
+        {
+            tried_classic.insert(mac);
+            match dial_rfcomm(mac).await {
+                Ok(stream) => {
+                    connected = Some((stream, recent.rdi));
+                }
+                Err(e) => {
+                    debug!("{INNER_NAME}: fast-path RFCOMM to {mac} failed ({e}); scanning");
+                    invalidate_cached_target(&si.name, Some(recent.addr));
+                    remove_stale_bluez_device(&adapter, recent.addr).await;
+                    last_err = Some(e);
+                }
             }
-            let targets = match scan_once(&adapter, Duration::from_secs(20), Some(&si.name)).await {
+        }
+
+        // The phone rotates its LE address (and PSM) every few minutes, and a
+        // scan can still surface the pre-rotation address from BlueZ's cache.
+        // A failed dial retries with a fresh scan. Addresses that already
+        // failed are deprioritized; cached stale entries are evicted on timeout.
+        for round in 1..=3u8 {
+            if connected.is_some() {
+                break;
+            }
+            if round > 1 {
+                // Brief settle so BlueZ finishes winding the previous discovery/dial down.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            let targets = match scan_once(&adapter, Duration::from_secs(12), Some(&si.name)).await {
                 Ok(t) => t,
                 Err(e) => {
                     warn!("{INNER_NAME}: scan round {round} failed ({e}); retrying");
@@ -276,6 +328,7 @@ impl TcpServer {
                         target.addr
                     );
                     tried.push(target.addr);
+                    invalidate_cached_target(&si.name, Some(target.addr));
                     last_err = Some(e);
                     // The phone can advertise both methods. A working LE
                     // socket alone does not mean the app answered its setup.
@@ -284,7 +337,7 @@ impl TcpServer {
                         target.psm.is_some() && tried_classic.insert(*mac)
                     }) {
                         info!("{INNER_NAME}: trying receiver's advertised Classic Bluetooth service");
-                        match tokio::time::timeout(Duration::from_secs(12), dial_rfcomm(mac)).await {
+                        match tokio::time::timeout(Duration::from_secs(8), dial_rfcomm(mac)).await {
                             Ok(Ok(stream)) => {
                                 connected = Some((stream, target.rdi));
                                 break;
@@ -322,6 +375,7 @@ impl TcpServer {
             si.ob,
             rdi,
         );
+        #[allow(clippy::absurd_extreme_comparisons)]
         if total_bytes <= crate::hdl::PREFER_WIFI_ABOVE_BYTES {
             // Bluetooth/BLE_L2CAP only: the phone (advertiser) has no Wi-Fi
             // medium in common with us, so it never offers an upgrade.

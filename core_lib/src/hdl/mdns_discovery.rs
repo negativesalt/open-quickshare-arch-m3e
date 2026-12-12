@@ -1,12 +1,38 @@
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use once_cell::sync::Lazy;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::DeviceType;
 use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info};
+
+/// Live mDNS-resolved LAN endpoints keyed by service fullname -> `(device_name, ip:port)`.
+/// Cleared when discovery stops so stale LAN entries never linger across sessions.
+static LIVE_LAN_ENDPOINTS: Lazy<RwLock<HashMap<String, (String, String)>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+
+pub(crate) fn live_lan_endpoint(name: &str) -> Option<String> {
+    let guard = LIVE_LAN_ENDPOINTS.read().ok()?;
+    let mut matches = guard
+        .values()
+        .filter(|(dev_name, _)| dev_name == name)
+        .map(|(_, addr)| addr.as_str());
+    let first = matches.next()?;
+    if matches.any(|other| other != first) {
+        return None;
+    }
+    Some(first.to_owned())
+}
+
+pub(crate) fn evict_lan_endpoint(addr: &str) {
+    if let Ok(mut guard) = LIVE_LAN_ENDPOINTS.write() {
+        guard.retain(|_, (_, entry_addr)| entry_addr != addr);
+    }
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EndpointInfo {
@@ -94,8 +120,8 @@ impl MDnsDiscovery {
                                         }
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
-                                            id: ip_port,
-                                            name: Some(dn),
+                                            id: ip_port.clone(),
+                                            name: Some(dn.clone()),
                                             ip: Some(ip.to_string()),
                                             port: Some(port.to_string()),
                                             rtype: Some(dt),
@@ -104,6 +130,9 @@ impl MDnsDiscovery {
                                             ble_psm: None,
                                         };
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
+                                        if let Ok(mut live) = LIVE_LAN_ENDPOINTS.write() {
+                                            live.insert(fullname.clone(), (dn, ip_port));
+                                        }
                                         cache.insert(fullname.clone(), ei.clone());
                                         let _ = self.sender.send(ei);
                                         break;
@@ -117,6 +146,9 @@ impl MDnsDiscovery {
                                     if let Some(id) = should_remove {
                                         info!("ServiceRemoved: Remove a previous service: {}", fullname);
                                         cache.remove(&fullname);
+                                        if let Ok(mut live) = LIVE_LAN_ENDPOINTS.write() {
+                                            live.remove(&fullname);
+                                        }
                                         let _ = self.sender.send(EndpointInfo {
                                             id,
                                             ..Default::default()
@@ -136,8 +168,37 @@ impl MDnsDiscovery {
             }
         }
 
+        if let Ok(mut live) = LIVE_LAN_ENDPOINTS.write() {
+            live.clear();
+        }
         let _ = self.daemon.stop_browse(service_type);
-        let _ = self.daemon.shutdown();
+        if let Ok(rx) = self.daemon.shutdown() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                rx.recv_async(),
+            )
+            .await;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_lan_endpoint_tracks_and_clears_by_device_name() {
+        let fullname = "test-lan._FC9F5ED42C8A._tcp.local.".to_string();
+        {
+            let mut live = LIVE_LAN_ENDPOINTS.write().unwrap();
+            live.insert(fullname.clone(), ("ZilchTest".into(), "192.168.1.42:43563".into()));
+        }
+        assert_eq!(live_lan_endpoint("ZilchTest").as_deref(), Some("192.168.1.42:43563"));
+        {
+            let mut live = LIVE_LAN_ENDPOINTS.write().unwrap();
+            live.remove(&fullname);
+        }
+        assert_eq!(live_lan_endpoint("ZilchTest"), None);
     }
 }

@@ -144,6 +144,9 @@ impl MDnsServer {
         if let Ok(event) = receiver.recv() {
             info!("MDnsServer: service unregistered: {:?}", event);
         }
+        if let Ok(rx) = self.daemon.shutdown() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv_async()).await;
+        }
 
         Ok(())
     }

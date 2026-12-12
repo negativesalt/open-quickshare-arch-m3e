@@ -1,0 +1,81 @@
+name: Build Linux Release Binary
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & Bluetooth build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            protobuf-compiler \
+            file
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.7.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/main/pnpm-lock.yaml
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo crates & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core_lib -> target
+            app/main/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: app/main
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust tests (core_lib + src-tauri)
+        run: |
+          cargo test --manifest-path core_lib/Cargo.toml
+          cargo test --manifest-path app/main/src-tauri/Cargo.toml
+
+      - name: Run frontend type-check & unit tests
+        working-directory: app/main
+        run: |
+          pnpm ts-check
+          pnpm vitest run tests/unit/scheme.test.ts
+
+      - name: Build Tauri Linux release binary (standalone, no bundle)
+        working-directory: app/main
+        run: pnpm tauri build --no-bundle
+
+      - name: Upload rquickshare release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-quickshare-linux-x64
+          path: app/main/src-tauri/target/release/rquickshare
+          if-no-files-found: error
+          retention-days: 14

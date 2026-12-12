@@ -155,7 +155,7 @@ async fn run() -> Result<(), anyhow::Error> {
             #[cfg(not(target_os = "macos"))]
             let icon = app.default_window_icon().unwrap().clone();
 
-            let tray = TrayIconBuilder::new()
+            let tray = TrayIconBuilder::with_id("open-quickshare")
                 .icon(icon)
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id().as_ref() {

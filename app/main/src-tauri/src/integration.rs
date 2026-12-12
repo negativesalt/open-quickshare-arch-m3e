@@ -23,6 +23,7 @@ pub struct PendingSend(pub Mutex<Option<Vec<String>>>);
 const MARKER: &str = "Written by Open QuickShare";
 const DOLPHIN_FILE: &str = "open-quickshare-send.desktop";
 const NAUTILUS_FILE: &str = "Send via Quick Share";
+const THUNAR_ACTION_ID: &str = "open-quickshare-send";
 
 /// The paths after `--send`, made absolute against `cwd`, keeping regular
 /// files only. `None` if there is no `--send` at all.
@@ -113,6 +114,74 @@ fn data_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
 }
 
+fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn sync_thunar_uca(uca_path: &Path, enabled: bool, exe: Option<&Path>, icon: &Path) -> std::io::Result<()> {
+    let Ok(existing) = std::fs::read_to_string(uca_path) else {
+        return Ok(());
+    };
+    let start_marker = format!("<!-- {MARKER} -->");
+    let end_marker = format!("<!-- /{MARKER} -->");
+    let stripped = if let (Some(start), Some(end)) = (existing.find(&start_marker), existing.find(&end_marker)) {
+        let after_end = end + end_marker.len();
+        let after = existing[after_end..].strip_prefix('\n').unwrap_or(&existing[after_end..]);
+        format!("{}{}", &existing[..start], after)
+    } else {
+        existing.clone()
+    };
+
+    let updated = if enabled {
+        let Some(exe) = exe else {
+            return Ok(());
+        };
+        let cmd = format!("{} --send %F", sh_quote(exe));
+        let block = format!(
+            "{start_marker}\n\
+             <action>\n\
+             \t<icon>{}</icon>\n\
+             \t<name>Send via Quick Share</name>\n\
+             \t<submenu></submenu>\n\
+             \t<unique-id>{THUNAR_ACTION_ID}</unique-id>\n\
+             \t<command>{}</command>\n\
+             \t<description>Send selected files with Open QuickShare</description>\n\
+             \t<range></range>\n\
+             \t<patterns>*</patterns>\n\
+             \t<startup-notify/>\n\
+             \t<audio-files/>\n\
+             \t<image-files/>\n\
+             \t<other-files/>\n\
+             \t<text-files/>\n\
+             \t<video-files/>\n\
+             </action>\n\
+             {end_marker}\n",
+            xml_escape(&icon.to_string_lossy()),
+            xml_escape(&cmd),
+        );
+        if let Some(pos) = stripped.rfind("</actions>") {
+            format!("{}{block}{}", &stripped[..pos], &stripped[pos..])
+        } else {
+            return Ok(());
+        }
+    } else {
+        stripped
+    };
+
+    if updated != existing {
+        std::fs::write(uca_path, updated)?;
+    }
+    Ok(())
+}
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
@@ -171,10 +240,14 @@ pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
     };
     let dolphin = data.join("kio/servicemenus").join(DOLPHIN_FILE);
     let nautilus = data.join("nautilus/scripts").join(NAUTILUS_FILE);
+    let thunar = config_home().map(|c| c.join("Thunar/uca.xml"));
 
     if !enabled {
         remove_ours(&dolphin);
         remove_ours(&nautilus);
+        if let Some(ref thunar_uca) = thunar {
+            let _ = sync_thunar_uca(thunar_uca, false, None, Path::new(""));
+        }
         return Ok(());
     }
     let Some(exe) = launcher() else {
@@ -184,6 +257,14 @@ pub fn sync_file_manager_menu(enabled: bool) -> Result<(), String> {
 
     let mut errors = Vec::new();
     let icon = app_icon().unwrap_or_default();
+
+    if let Some(ref thunar_uca) = thunar {
+        if thunar_uca.exists() {
+            if let Err(e) = sync_thunar_uca(thunar_uca, true, Some(&exe), &icon) {
+                errors.push(format!("Thunar: {e}"));
+            }
+        }
+    }
 
     if on_path("dolphin") || dolphin.exists() {
         let entry = format!(

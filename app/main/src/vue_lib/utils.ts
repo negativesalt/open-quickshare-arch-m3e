@@ -8,6 +8,18 @@ import type { ChannelAction } from '@martichou/core_lib/bindings/ChannelAction';
 import { gt } from 'semver';
 import { applyThemeWithScheme } from './scheme';
 
+function isSameDevice(
+	aName: string | null | undefined,
+	aType: string | null | undefined,
+	bName: string | null | undefined,
+	bType: string | null | undefined,
+): boolean {
+	if (!aName || !bName || aName !== bName) return false;
+	const t1 = aType ?? 'Unknown';
+	const t2 = bType ?? 'Unknown';
+	return t1 === t2 || t1 === 'Unknown' || t2 === 'Unknown';
+}
+
 function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 	const ndisplayed = new Array<DisplayedItem>();
 
@@ -29,7 +41,7 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 		// goes stale (device left the network) its failed connect removes it,
 		// revealing the BLE card again.
 		const dupIdx = ndisplayed.findIndex((nel) => nel.endpoint
-			&& nel.name === card.name && nel.deviceType === card.deviceType);
+			&& isSameDevice(nel.name, nel.deviceType, card.name, card.deviceType));
 		if (dupIdx !== -1) {
 			// Never swap the card's identity while a connection to it is in
 			// flight: the user's next click would fire a SECOND, parallel send
@@ -207,7 +219,7 @@ async function sendInfo(vm: TauriVM, eid: string, payload: OutboundPayload | und
 	const selected = vm.endpointsInfo.find((el) => el.id === eid && el.present);
 	if (!selected) return;
 	const sameDevice = vm.endpointsInfo.filter((el) => el.present
-		&& selected.name && el.name === selected.name && el.rtype === selected.rtype);
+		&& isSameDevice(el.name, el.rtype, selected.name, selected.rtype));
 	const wifi = sameDevice.filter((el) => !el.ble_addr && el.ip && el.port);
 	const bluetooth = sameDevice.filter((el) => el.ble_addr);
 	// Prefer a newly discovered Wi-Fi address even if the shown card was BLE.

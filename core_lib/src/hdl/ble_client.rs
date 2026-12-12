@@ -49,13 +49,13 @@ const QS_SERVICE_UUID: u16 = 0xFEF3;
 const RECV_MTU: u16 = 4096;
 /// Hard cap on the CoC connect itself (Stage 0 measured ~0.5s; a phone that
 /// wandered out of range should fail fast, not hang the send).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// How much longer a scan keeps hoping for a live advert once a cached
 /// candidate is already in hand -- the cache entry is usually still valid,
 /// so waiting out the whole window before trying it just burns seconds.
-const GHOST_WAIT: Duration = Duration::from_secs(6);
+const GHOST_WAIT: Duration = Duration::from_millis(1500);
 /// How long to wait for the phone's `DataConnectionReady` after we ask.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// A phone discovered over BLE that we can send to (either via BLE L2CAP CoC
 /// when `psm` is present, or via Classic Bluetooth RFCOMM when `bt_mac` is
@@ -71,6 +71,8 @@ pub struct BleTarget {
     pub endpoint_id: [u8; 4],
     /// Device name + type parsed from the advertisement's endpoint_info.
     pub rdi: RemoteDeviceInfo,
+    /// True when seen with a live RSSI during this scan (not a stale BlueZ cache ghost).
+    pub live: bool,
 }
 
 /// The interesting fields of a decoded 0xFEF3 receiver advertisement.
@@ -162,7 +164,7 @@ pub fn decode_receiver_advert(sd: &[u8]) -> Option<ReceiverAdvert> {
 }
 
 impl ReceiverAdvert {
-    fn into_target(self, addr: Address, addr_type: AddressType) -> Option<BleTarget> {
+    fn into_target(self, addr: Address, addr_type: AddressType, live: bool) -> Option<BleTarget> {
         if self.psm.is_none() && self.bt_mac.is_none() {
             return None;
         }
@@ -176,8 +178,51 @@ impl ReceiverAdvert {
                 name: self.name.unwrap_or_else(|| addr.to_string()),
                 device_type: self.device_type,
             },
+            live,
         })
     }
+}
+
+/// Short-lived cache of recently seen live BLE targets keyed by lowercase device
+/// name, so an immediate send right after `ble_discovery` can skip a redundant
+/// scan when a static Classic BR/EDR MAC is already known.
+static RECENT_TARGETS: Lazy<std::sync::Mutex<HashMap<String, (BleTarget, Instant)>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+const RECENT_TARGET_TTL: Duration = Duration::from_secs(20);
+
+pub(crate) fn recent_rfcomm_target(name: &str) -> Option<BleTarget> {
+    let key = name.to_lowercase();
+    let mut guard = RECENT_TARGETS.lock().ok()?;
+    if let Some((target, seen_at)) = guard.get(&key) {
+        if seen_at.elapsed() > RECENT_TARGET_TTL {
+            guard.remove(&key);
+            return None;
+        }
+        if target.psm.is_none() && target.bt_mac.is_some() {
+            return Some(target.clone());
+        }
+    }
+    None
+}
+
+pub(crate) fn invalidate_cached_target(name: &str, addr: Option<Address>) {
+    if let Ok(mut guard) = RECENT_TARGETS.lock() {
+        guard.remove(&name.to_lowercase());
+        if let Some(a) = addr {
+            guard.retain(|_, (t, _)| t.addr != a);
+        }
+    }
+}
+
+pub(crate) async fn remove_stale_bluez_device(adapter: &Adapter, addr: Address) {
+    if let Ok(dev) = adapter.device(addr) {
+        if dev.is_paired().await.unwrap_or(false) || dev.is_connected().await.unwrap_or(false) {
+            debug!("{INNER_NAME}: skipping BlueZ removal for paired/connected device {addr}");
+            return;
+        }
+    }
+    debug!("{INNER_NAME}: invalidating stale cached BlueZ device {addr}");
+    let _ = adapter.remove_device(addr).await;
 }
 
 /// Scans (up to `timeout`) for visible receivers advertising a PSM.
@@ -243,14 +288,14 @@ pub async fn scan_once(
             continue;
         }
         let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
-        if let Some(t) = advert.into_target(addr, addr_type) {
+        let live = dev.rssi().await.ok().flatten().is_some();
+        if let Some(t) = advert.into_target(addr, addr_type, live) {
             // Skip phones other than the one we're after (name is stable across
             // the LE address rotation; the address is not). Case-insensitive
             // substring so a distinctive fragment selects among several phones.
             if want_name.is_some_and(|w| !t.rdi.name.to_lowercase().contains(&w.to_lowercase())) {
                 continue;
             }
-            let live = dev.rssi().await.ok().flatten().is_some();
             if logged.insert(addr) {
                 info!(
                     "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} name {:?}{}",
@@ -263,11 +308,21 @@ pub async fn scan_once(
                 );
             }
             if !live {
+                // Static BR/EDR MACs for RFCOMM-only devices (e.g. Samsung) do not
+                // rotate like LE random addresses/PSMs — no need to burn seconds
+                // waiting for a live LE packet when we can probe RFCOMM directly.
+                if t.psm.is_none() && t.bt_mac.is_some() {
+                    targets.insert(addr, t);
+                    break;
+                }
                 if ghost.is_none() {
                     wake = wake.min(Instant::now() + GHOST_WAIT);
                 }
                 ghost.get_or_insert(t);
                 continue;
+            }
+            if let Ok(mut guard) = RECENT_TARGETS.lock() {
+                guard.insert(t.rdi.name.to_lowercase(), (t.clone(), Instant::now()));
             }
             targets.insert(addr, t);
             // Enough to connect; stop scanning so the CoC connect isn't racing
@@ -386,7 +441,10 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
             continue;
         }
         let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
-        if let Some(t) = advert.into_target(addr, addr_type) {
+        if let Some(t) = advert.into_target(addr, addr_type, true) {
+            if let Ok(mut guard) = RECENT_TARGETS.lock() {
+                guard.insert(t.rdi.name.to_lowercase(), (t.clone(), Instant::now()));
+            }
             targets.insert(t.rdi.name.clone(), t);
         }
     }
@@ -473,7 +531,14 @@ pub async fn dial(
 ) -> Result<MigratableStream, anyhow::Error> {
     let Some(psm) = target.psm else {
         if let Some(bt_mac) = target.bt_mac {
-            return dial_rfcomm(bt_mac).await;
+            let res = dial_rfcomm(bt_mac).await;
+            if res.is_err() {
+                invalidate_cached_target(&target.rdi.name, Some(target.addr));
+                if !target.live {
+                    remove_stale_bluez_device(adapter, target.addr).await;
+                }
+            }
+            return res;
         }
         anyhow::bail!(
             "target {} has neither an L2CAP PSM nor a Classic BT MAC",
@@ -490,7 +555,7 @@ pub async fn dial(
         let _ = dev.disconnect().await;
     }
     // Let BlueZ finish winding the scan/disconnect down before we connect.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
 
     // `bluer`'s connect returns Ok without validating when the `connect()`
     // syscall succeeds *immediately* (SO_ERROR is only checked on the
@@ -499,7 +564,8 @@ pub async fn dial(
     // the first write then fails ENOTCONN. So validate by sending the opening
     // RequestDataConnection frame, and retry the whole connect if it fails.
     let mut stream = None;
-    for attempt in 1..=5 {
+    let max_attempts = if target.live { 4 } else { 1 };
+    for attempt in 1..=max_attempts {
         let socket = Socket::<Stream>::new_stream()?;
         // The phone accepts an insecure (unbonded) channel; asking for more fails.
         socket.set_security(Security {
@@ -519,7 +585,10 @@ pub async fn dial(
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 debug!("{INNER_NAME}: connect attempt {attempt} failed: {e}");
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                if !target.live {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
             Err(_) => {
@@ -527,7 +596,11 @@ pub async fn dial(
                     "{INNER_NAME}: connect attempt {attempt} to {} timed out",
                     target.addr
                 );
-                continue;
+                // First timeout on a cached/stale LE address: invalidate immediately
+                // instead of burning retries on a rotated random MAC.
+                invalidate_cached_target(&target.rdi.name, Some(target.addr));
+                remove_stale_bluez_device(adapter, target.addr).await;
+                break;
             }
         };
         debug!(
@@ -573,9 +646,16 @@ pub async fn dial(
         drop(s);
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let mut stream = stream.ok_or_else(|| {
-        anyhow::anyhow!("couldn't establish a live L2CAP channel to {}", target.addr)
-    })?;
+    let mut stream = match stream {
+        Some(s) => s,
+        None => {
+            invalidate_cached_target(&target.rdi.name, Some(target.addr));
+            if !target.live {
+                remove_stale_bluez_device(adapter, target.addr).await;
+            }
+            anyhow::bail!("couldn't establish a live L2CAP channel to {}", target.addr);
+        }
+    };
 
     // The opening RequestDataConnection is already sent; await DataConnectionReady.
     // (Stage 0: reading before speaking gets us reset.)
@@ -584,11 +664,19 @@ pub async fn dial(
     loop {
         let msg = tokio::select! {
             _ = tokio::time::sleep_until(ready_deadline) => {
+                invalidate_cached_target(&target.rdi.name, Some(target.addr));
+                remove_stale_bluez_device(adapter, target.addr).await;
                 anyhow::bail!("no DataConnectionReady from {} within {:?}", target.addr, HANDSHAKE_TIMEOUT);
             }
             frame = read_frame(&mut stream, &mut leftover) => match frame? {
                 Some(m) => m,
-                None => anyhow::bail!("{} closed during the data-connection handshake", target.addr),
+                None => {
+                    invalidate_cached_target(&target.rdi.name, Some(target.addr));
+                    if !target.live {
+                        remove_stale_bluez_device(adapter, target.addr).await;
+                    }
+                    anyhow::bail!("{} closed during the data-connection handshake", target.addr);
+                }
             },
         };
         if msg == [CMD_RESPONSE_DATA_CONNECTION_READY] {
@@ -709,7 +797,7 @@ async fn sdp_lookup_rfcomm_channel(bt_mac: Address) -> Result<u8, anyhow::Error>
 
     sdp.send(&pdu).await?;
     let mut resp = [0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_secs(5), sdp.recv(&mut resp))
+    let n = tokio::time::timeout(Duration::from_secs(3), sdp.recv(&mut resp))
         .await
         .map_err(|_| anyhow::anyhow!("SDP response from {bt_mac} timed out"))??;
 
@@ -782,7 +870,7 @@ mod tests {
             Some(Address::new([0x80, 0x07, 0x94, 0x1e, 0xfb, 0xa2]))
         );
         let target = adv
-            .into_target(Address::new([1, 2, 3, 4, 5, 6]), AddressType::LeRandom)
+            .into_target(Address::new([1, 2, 3, 4, 5, 6]), AddressType::LeRandom, true)
             .expect("bt_mac without PSM should still yield a connectable target");
         assert_eq!(target.psm, None);
         assert!(target.bt_mac.is_some());
@@ -793,5 +881,28 @@ mod tests {
         let resp =
             hex::decode("070001001900163514360011090004350c35031901003505190003080900").unwrap();
         assert_eq!(parse_sdp_rfcomm_channel(&resp), Some(9));
+    }
+
+    #[test]
+    fn recent_rfcomm_cache_stores_and_invalidates() {
+        let target = BleTarget {
+            addr: Address::new([0x30, 0x8e, 0xcf, 0x62, 0x01, 0x94]),
+            addr_type: AddressType::LeRandom,
+            psm: None,
+            bt_mac: Some(Address::new([0x08, 0xa5, 0xdf, 0xea, 0x74, 0x0c])),
+            endpoint_id: *b"TEST",
+            rdi: RemoteDeviceInfo {
+                name: "CacheTestPhone".into(),
+                device_type: DeviceType::Phone,
+            },
+            live: true,
+        };
+        {
+            let mut guard = RECENT_TARGETS.lock().unwrap();
+            guard.insert("cachetestphone".into(), (target.clone(), Instant::now()));
+        }
+        assert!(recent_rfcomm_target("CacheTestPhone").is_some());
+        invalidate_cached_target("CacheTestPhone", Some(target.addr));
+        assert!(recent_rfcomm_target("CacheTestPhone").is_none());
     }
 }

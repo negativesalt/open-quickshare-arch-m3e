@@ -109,17 +109,32 @@ async fn read_plain_frame<R: tokio::io::AsyncRead + Unpin>(
     Ok(data)
 }
 
+/// Write one length-prefixed `[u32 len][data]` frame to `socket`.
+async fn send_frame_on_socket<W: AsyncWrite + Unpin>(
+    socket: &mut W,
+    data: &[u8],
+) -> Result<(), anyhow::Error> {
+    let length = data.len();
+    let length_bytes = [
+        (length >> 24) as u8,
+        (length >> 16) as u8,
+        (length >> 8) as u8,
+        length as u8,
+    ];
+    let mut prefixed_length = Vec::with_capacity(length + 4);
+    prefixed_length.extend_from_slice(&length_bytes);
+    prefixed_length.extend_from_slice(data);
+    socket.write_all(&prefixed_length).await?;
+    socket.flush().await?;
+    Ok(())
+}
+
 /// Write one plaintext `[u32 len][frame]` message.
 async fn send_plain_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     data: &[u8],
 ) -> Result<(), anyhow::Error> {
-    let mut buf = Vec::with_capacity(4 + data.len());
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
-    stream.write_all(&buf).await?;
-    stream.flush().await?;
-    Ok(())
+    send_frame_on_socket(stream, data).await
 }
 
 /// Largest payload we'll attempt over a pure-BLE link when no Wi-Fi upgrade
@@ -261,6 +276,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         self.mediums = mediums;
     }
 
+    fn drop_wifi_guards(&mut self) {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        {
+            self.join_guard = None;
+            self.hotspot_guard = None;
+        }
+    }
+
+    async fn cancel_and_disconnect(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_millis(300), self.disconnection()).await;
+        self.drop_wifi_guards();
+    }
+
     async fn handle_action(&mut self, message: ChannelMessage) -> anyhow::Result<()> {
         if message.id != self.state.id {
             return Ok(());
@@ -269,7 +297,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         match action {
             TransferAction::TransferCancel => {
                 self.update_state(|state| state.state = TransferState::Cancelled, true).await;
-                self.disconnection().await?;
+                self.cancel_and_disconnect().await;
                 Err(anyhow!(crate::errors::AppError::NotAnError))
             }
             TransferAction::FileCancel(id) if self.state.state == TransferState::SendingFiles => {
@@ -798,7 +826,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 true,
             )
             .await;
-            self.disconnection().await?;
+            self.cancel_and_disconnect().await;
             return Err(anyhow!(crate::errors::AppError::NotAnError));
         }
 
@@ -831,7 +859,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }
             TransferState::SendingFiles => {}
             _ => {
-                info!(
+                debug!(
                     "Unhandled connection state in process_transfer_setup: {:?}",
                     self.state.state
                 );
@@ -1098,22 +1126,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
     }
 
-    /// Read one encrypted frame from the current channel, decrypt it (advancing
-    /// client_seq), and return the OfflineFrame without dispatching to the
-    /// payload state machine.
-    async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let data = read_frame_resumable(&mut self.socket, &mut self.rx_buf).await?;
+    /// Decode one frame already read off the current channel (advancing client_seq).
+    async fn decode_encrypted_frame(&mut self, data: &[u8]) -> Result<OfflineFrame, anyhow::Error> {
         if self.plaintext_channel {
-            return Ok(OfflineFrame::decode(&*data)?);
+            return Ok(OfflineFrame::decode(data)?);
         }
 
-        let smsg = match SecureMessage::decode(&*data) {
+        let smsg = match SecureMessage::decode(data) {
             Ok(m) => m,
             Err(e) => {
                 // Not an encrypted frame. Say what it was: a plaintext
                 // OfflineFrame here means the peer no longer treats this
                 // channel as encrypted (e.g. it is tearing the session down).
-                match OfflineFrame::decode(&*data) {
+                match OfflineFrame::decode(data) {
                     Ok(f) => warn!(
                         "peer sent a PLAINTEXT frame on the encrypted channel ({} bytes): {:?}",
                         data.len(),
@@ -1151,6 +1176,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         Ok(OfflineFrame::decode(d2d_msg.message())?)
     }
 
+    /// Read one encrypted frame from the current channel, decrypt it (advancing
+    /// client_seq), and return the OfflineFrame without dispatching to the
+    /// payload state machine.
+    async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
+        let data = read_frame_resumable(&mut self.socket, &mut self.rx_buf).await?;
+        self.decode_encrypted_frame(&data).await
+    }
+
     /// As the SENDER (the *discoverer*), take the Wi-Fi upgrade the phone (the
     /// *advertiser*) offers: the phone hosts and sends UPGRADE_PATH_AVAILABLE
     /// with its own ip:port; we connect out to it, introduce ourselves, drain the
@@ -1179,17 +1212,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         let mut deadline = tokio::time::Instant::now() + BWU_OFFER_TIMEOUT;
         let mut failed_lan = false;
         let mut declined_empty = 0u8;
+        let mut rx_open = true;
         loop {
             let offline = if let Some(stashed) = self.pending_bwu.take() {
                 stashed
             } else {
-                tokio::select! {
+                let frame_data = tokio::select! {
+                    action = self.receiver.recv(), if rx_open => {
+                        match action {
+                            Ok(action) => self.handle_action(action).await?,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                rx_open = false;
+                            }
+                        }
+                        continue;
+                    }
                     _ = tokio::time::sleep_until(deadline) => {
                         info!("BWU(send): phone offered no Wi-Fi upgrade within timeout; staying on BLE");
                         return Ok(false);
                     }
-                    frame = self.read_encrypted_offline_frame() => frame?,
-                }
+                    frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => frame?,
+                };
+                self.decode_encrypted_frame(&frame_data).await?
             };
             let bwu = offline
                 .v1
@@ -1232,7 +1277,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             if let Some((ip, port)) = socket {
                                 info!("BWU(send): phone offered WIFI_LAN at {ip}:{port}; connecting");
                                 if let Ok(Ok(tcp)) = tokio::time::timeout(
-                                    Duration::from_secs(4),
+                                    Duration::from_millis(1500),
                                     tokio::net::TcpStream::connect((ip, port)),
                                 ).await {
                                     return self.finish_upgrade_over(tcp).await;
@@ -1270,7 +1315,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             // machine off its own network); genuinely no
                             // shared network → Direct again, taken as-is.
                             // `PACKET_BWU_LAN_PREF=off` disables the dance.
-                            if !self.bwu_declined_direct
+                            if !failed_lan
+                                && !self.bwu_declined_direct
                                 && crate::utils::local_ipv4().is_some()
                                 && !std::env::var("PACKET_BWU_LAN_PREF")
                                     .map(|v| v.eq_ignore_ascii_case("off"))
@@ -1448,12 +1494,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         gateway: &str,
         port: u16,
     ) -> Result<bool, anyhow::Error> {
-        let guard = match crate::hdl::join_wifi(ssid, password).await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!("BWU(send): couldn't join '{ssid}' ({e}); staying on BLE");
-                self.send_upgrade_failure(medium).await;
-                return Ok(false);
+        let guard = {
+            let join_fut = crate::hdl::join_wifi(ssid, password);
+            tokio::pin!(join_fut);
+            let mut rx_open = true;
+            loop {
+                tokio::select! {
+                    res = &mut join_fut => break match res {
+                        Ok(g) => g,
+                        Err(e) => {
+                            warn!("BWU(send): couldn't join '{ssid}' ({e}); staying on BLE");
+                            self.send_upgrade_failure(medium).await;
+                            return Ok(false);
+                        }
+                    },
+                    action = self.receiver.recv(), if rx_open => {
+                        match action {
+                            Ok(message)
+                                if message.id == self.state.id
+                                    && matches!(
+                                        message.msg,
+                                        channel::Message::Lib {
+                                            action: TransferAction::TransferCancel
+                                        }
+                                    ) =>
+                            {
+                                self.update_state(|state| state.state = TransferState::Cancelled, true).await;
+                                self.cancel_and_disconnect().await;
+                                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                rx_open = false;
+                            }
+                        }
+                    }
+                }
             }
         };
         let gw: std::net::Ipv4Addr = match gateway.parse() {
@@ -1881,7 +1957,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             let result = self.state.file_result();
                             if result == TransferState::Cancelled {
                                 self.update_state(|state| state.state = result, true).await;
-                                self.disconnection().await?;
+                                self.cancel_and_disconnect().await;
                                 return Err(anyhow!(crate::errors::AppError::NotAnError));
                             }
                             let total = self.state.transfer_metadata.as_ref().map_or(0, |meta| meta.ack_bytes);
@@ -1955,9 +2031,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         while let Ok(message) = self.receiver.try_recv() {
                             self.handle_action(message).await?;
                         }
-                        // A peer can cancel a payload or send a keep-alive while
-                        // we are writing. A partial reply stays in rx_buf.
-                        if let Some(frame) = read_frame_resumable(&mut self.socket, &mut self.rx_buf).now_or_never() {
+                        // Drain any queued peer control frames (cancel, keep-alive,
+                        // disconnection) before the next chunk write; a partial reply
+                        // stays buffered in rx_buf.
+                        for _ in 0..16 {
+                            let Some(frame) =
+                                read_frame_resumable(&mut self.socket, &mut self.rx_buf)
+                                    .now_or_never()
+                            else {
+                                break;
+                            };
                             Box::pin(self.handle_frame(frame?)).await?;
                         }
 
@@ -2018,9 +2101,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 							}),
 						};
 
-                        tokio::time::timeout(CHUNK_WRITE_TIMEOUT, self.encrypt_and_send(&wrapper))
-                            .await
-                            .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
+                        let encoded_chunk = self.encode_encrypted_frame(&wrapper).await?;
+                        let mut deferred_file_cancels = Vec::new();
+                        let mut cancelled = false;
+                        {
+                            let write_fut = tokio::time::timeout(
+                                CHUNK_WRITE_TIMEOUT,
+                                send_frame_on_socket(&mut self.socket, &encoded_chunk),
+                            );
+                            tokio::pin!(write_fut);
+                            let mut rx_open = true;
+                            loop {
+                                tokio::select! {
+                                    res = &mut write_fut => {
+                                        res.map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
+                                        break;
+                                    }
+                                    msg = self.receiver.recv(), if rx_open => {
+                                        match msg {
+                                            Ok(message) if message.id == self.state.id => {
+                                                match message.msg {
+                                                    channel::Message::Lib { action: TransferAction::TransferCancel } => {
+                                                        cancelled = true;
+                                                        break;
+                                                    }
+                                                    channel::Message::Lib { action: TransferAction::FileCancel(_) } => {
+                                                        deferred_file_cancels.push(message);
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                                rx_open = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if cancelled {
+                            // `write_all` may have been dropped mid-frame; drop Wi-Fi guards
+                            // immediately instead of writing a frame onto a partial wire stream.
+                            self.update_state(|state| state.state = TransferState::Cancelled, true).await;
+                            self.drop_wifi_guards();
+                            return Err(anyhow!(crate::errors::AppError::NotAnError));
+                        }
+                        for msg in deferred_file_cancels {
+                            self.handle_action(msg).await?;
+                        }
                         // Every file sends a final chunk. For a zero-byte file
                         // it is also the first chunk, at offset and index zero.
                         if last_chunk {
@@ -2340,9 +2469,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         Ok(())
     }
 
-    async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+    async fn encode_encrypted_frame(&mut self, frame: &OfflineFrame) -> Result<Vec<u8>, anyhow::Error> {
         if self.plaintext_channel {
-            return self.send_frame(frame.encode_to_vec()).await;
+            return Ok(frame.encode_to_vec());
         }
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
@@ -2384,9 +2513,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             signature: result.into_bytes().to_vec(),
         };
 
-        self.send_frame(smsg.encode_to_vec()).await?;
+        Ok(smsg.encode_to_vec())
+    }
 
-        Ok(())
+    async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+        let data = self.encode_encrypted_frame(frame).await?;
+        self.send_frame(data).await
     }
 
     async fn send_keepalive(&mut self, ack: bool) -> Result<(), anyhow::Error> {
@@ -2407,24 +2539,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     }
 
     async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), anyhow::Error> {
-        let length = data.len();
-
-        // Prepare length prefix in big-endian format
-        let length_bytes = [
-            (length >> 24) as u8,
-            (length >> 16) as u8,
-            (length >> 8) as u8,
-            length as u8,
-        ];
-
-        let mut prefixed_length = Vec::with_capacity(length + 4);
-        prefixed_length.extend_from_slice(&length_bytes);
-        prefixed_length.extend_from_slice(&data);
-
-        self.socket.write_all(&prefixed_length).await?;
-        self.socket.flush().await?;
-
-        Ok(())
+        send_frame_on_socket(&mut self.socket, &data).await
     }
 
     async fn get_server_seq_inc(&mut self) -> i32 {
@@ -2567,6 +2682,36 @@ mod empty_file_tests {
         }
         assert_eq!(std::fs::metadata(empty_path)?.len(), 0);
         assert_eq!(std::fs::read(content_path)?, b"test");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_transfer_action_aborts_immediately() -> anyhow::Result<()> {
+        let (socket, _peer) = tokio::io::duplex(64);
+        let (sender, _) = tokio::sync::broadcast::channel(8);
+        let mut transfer = OutboundRequest::new(
+            *b"test",
+            socket,
+            "cancel-id".into(),
+            sender.clone(),
+            OutboundPayload::Files(vec![]),
+            RemoteDeviceInfo {
+                device_type: DeviceType::Phone,
+                name: "Test".into(),
+            },
+        );
+        transfer.plaintext_channel = true;
+        sender.send(ChannelMessage {
+            id: "cancel-id".into(),
+            msg: channel::Message::Lib {
+                action: TransferAction::TransferCancel,
+            },
+        })?;
+        let err = tokio::time::timeout(Duration::from_millis(500), transfer.handle())
+            .await?
+            .unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(crate::errors::AppError::NotAnError)));
+        assert_eq!(transfer.state.state, TransferState::Cancelled);
         Ok(())
     }
 }

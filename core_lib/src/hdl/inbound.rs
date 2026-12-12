@@ -524,6 +524,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         Ok(OfflineFrame::decode(d2d_msg.message())?)
     }
 
+    fn drop_wifi_guards(&mut self) {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        {
+            self.join_guard = None;
+            self.hotspot_guard = None;
+        }
+    }
+
+    async fn cancel_and_disconnect(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_millis(300), self.disconnection()).await;
+        self.drop_wifi_guards();
+    }
+
     async fn handle_action(&mut self, message: ChannelMessage) -> anyhow::Result<()> {
         if message.id != self.state.id {
             return Ok(());
@@ -533,12 +546,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             TransferAction::ConsentAccept => self.accept_transfer().await,
             TransferAction::ConsentDecline if self.state.state == TransferState::WaitingForUserConsent => {
                 self.update_state(|state| state.state = TransferState::Rejected, true).await;
-                self.reject_transfer(Some(sharing_nearby::connection_response_frame::Status::Reject)).await?;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    self.reject_transfer(Some(sharing_nearby::connection_response_frame::Status::Reject)),
+                )
+                .await;
+                self.drop_wifi_guards();
                 Err(anyhow!(crate::errors::AppError::NotAnError))
             }
             TransferAction::TransferCancel => {
                 self.update_state(|state| state.state = TransferState::Cancelled, true).await;
-                self.disconnection().await?;
+                self.cancel_and_disconnect().await;
                 Err(anyhow!(crate::errors::AppError::NotAnError))
             }
             TransferAction::FileCancel(id) if self.state.state == TransferState::ReceivingFiles => {
@@ -1401,7 +1419,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 true,
             )
             .await;
-            self.disconnection().await?;
+            self.cancel_and_disconnect().await;
             return Err(anyhow!(crate::errors::AppError::NotAnError));
         }
 
@@ -1441,8 +1459,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     );
                 }
             }
+            TransferState::ReceivingFiles => {
+                debug!(
+                    "Ignoring extra transfer setup frame ({:?}) while ReceivingFiles",
+                    v1_frame.r#type()
+                );
+            }
             _ => {
-                info!(
+                debug!(
                     "Unhandled connection state in process_transfer_setup: {:?}",
                     self.state.state
                 );
@@ -2123,26 +2147,11 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         Ok(())
     }
 
-    /// Close out the prior (BLE) channel after `drain_prior_channel`: send the
-    /// unencrypted `DISCONNECTION` frame and give it a brief moment to flush
-    /// through the weave bridge before dropping the BLE side.
-    async fn close_prior_channel(&mut self) {
-        let disc = OfflineFrame {
-            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-            v1: Some(location_nearby_connections::V1Frame {
-                r#type: Some(
-                    location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
-                ),
-                disconnection: Some(location_nearby_connections::DisconnectionFrame {
-                    request_safe_to_disconnect: Some(false),
-                    ack_safe_to_disconnect: Some(false),
-                }),
-                ..Default::default()
-            }),
-        };
-        let _ = self.send_frame(disc.encode_to_vec()).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    /// Close out the prior (BLE) channel after `drain_prior_channel`.
+    /// Nearby Connections switches mediums directly once `SAFE_TO_CLOSE_PRIOR_CHANNEL`
+    /// is exchanged without sending an endpoint-level `OfflineFrame::Disconnection`
+    /// on the prior socket; dropping `self.socket` closes the bridge cleanly.
+    async fn close_prior_channel(&mut self) {}
 
     /// Run the Wi-Fi bandwidth upgrade: offer a TCP path over the (encrypted) BLE
     /// channel, accept the phone, exchange the plaintext CLIENT_INTRODUCTION/ACK,
@@ -2160,7 +2169,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         if self.bwu_gave_up {
             warn!("BWU: Wi-Fi connection with the sender could not be set up; cancelling (Bluetooth is not used for file data)");
             self.update_state(|e| e.state = TransferState::Cancelled, true).await;
-            self.disconnection().await?;
+            self.cancel_and_disconnect().await;
             return Err(anyhow!(crate::errors::AppError::NotAnError));
         }
 
@@ -2202,6 +2211,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 .as_ref()
                 .map(|m| m.total_bytes)
                 .unwrap_or(0);
+            #[allow(clippy::absurd_extreme_comparisons)]
             if total_bytes <= crate::hdl::PREFER_WIFI_ABOVE_BYTES {
                 info!("BWU: {total_bytes}-byte payload; staying on Bluetooth, no hotspot");
                 return Ok(());
