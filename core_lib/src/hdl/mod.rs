@@ -9,7 +9,7 @@ use crate::utils::RemoteDeviceInfo;
 
 /// Wi-Fi only: any non-empty payload negotiates Wi-Fi; Bluetooth carries
 /// discovery and the handshake, never file data.
-pub(crate) const PREFER_WIFI_ABOVE_BYTES: u64 = 0;
+pub(crate) const PREFER_WIFI_ABOVE_BYTES: u64 = 512 * 1024;
 
 /// MediumMetadata.supports_5_ghz: what the local radio really supports.
 pub(crate) fn local_supports_5ghz() -> bool {

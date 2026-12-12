@@ -140,6 +140,61 @@ async fn send_plain_frame<W: AsyncWrite + Unpin>(
     send_frame_on_socket(stream, data).await
 }
 
+fn ipv4_in_cidr(target: std::net::Ipv4Addr, network: std::net::Ipv4Addr, prefix: u32) -> bool {
+    if prefix > 32 {
+        return false;
+    }
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    (u32::from(target) & mask) == (u32::from(network) & mask)
+}
+
+/// Fast local check (~2 ms) for whether `target` lies inside any active global
+/// IPv4 subnet on this host. Fails open (`true`) if `ip` is unavailable.
+#[cfg(target_os = "linux")]
+fn is_ipv4_on_local_subnet(target: std::net::Ipv4Addr) -> bool {
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parsed_any = false;
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "inet" {
+                if let Some(cidr) = tokens.next() {
+                    if let Some((ip_s, pfx_s)) = cidr.split_once('/') {
+                        if let (Ok(local_ip), Ok(prefix)) =
+                            (ip_s.parse::<std::net::Ipv4Addr>(), pfx_s.parse::<u32>())
+                        {
+                            parsed_any = true;
+                            if ipv4_in_cidr(target, local_ip, prefix) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    !parsed_any
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_ipv4_on_local_subnet(_target: std::net::Ipv4Addr) -> bool {
+    true
+}
+
 /// Largest payload we'll attempt over a pure-BLE link when no Wi-Fi upgrade
 /// happened. Above this the phone gives up, so we fail fast with guidance.
 const BLE_SEND_MAX_BYTES: i64 = 1024 * 1024;
@@ -1293,16 +1348,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     Some((std::net::Ipv4Addr::from(bytes), port))
                                 });
                             if let Some((ip, port)) = socket {
-                                info!(
-                                    "BWU(send): phone offered WIFI_LAN at {ip}:{port}; connecting"
-                                );
-                                if let Ok(Ok(tcp)) = tokio::time::timeout(
-                                    Duration::from_millis(1500),
-                                    tokio::net::TcpStream::connect((ip, port)),
-                                )
-                                .await
-                                {
-                                    return self.finish_upgrade_over(tcp).await;
+                                if !is_ipv4_on_local_subnet(ip) {
+                                    info!(
+                                        "BWU(send): phone offered WIFI_LAN at {ip}:{port} (not on any local subnet); skipping probe"
+                                    );
+                                } else {
+                                    info!(
+                                        "BWU(send): phone offered WIFI_LAN at {ip}:{port}; connecting"
+                                    );
+                                    if let Ok(Ok(tcp)) = tokio::time::timeout(
+                                        Duration::from_millis(1500),
+                                        tokio::net::TcpStream::connect((ip, port)),
+                                    )
+                                    .await
+                                    {
+                                        return self.finish_upgrade_over(tcp).await;
+                                    }
                                 }
                             }
 
@@ -1340,11 +1401,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             // machine off its own network); genuinely no
                             // shared network → Direct again, taken as-is.
                             // `PACKET_BWU_LAN_PREF=off` disables the dance.
+                            // Accept the first Wi-Fi Direct/Hotspot offer immediately for
+                            // fast off-LAN startups. Set `PACKET_BWU_LAN_PREF=on` to
+                            // re-enable declining the first Direct offer in favour of LAN.
                             if !failed_lan
                                 && !self.bwu_declined_direct
                                 && crate::utils::local_ipv4().is_some()
-                                && !std::env::var("PACKET_BWU_LAN_PREF")
-                                    .map(|v| v.eq_ignore_ascii_case("off"))
+                                && std::env::var("PACKET_BWU_LAN_PREF")
+                                    .map(|v| v.eq_ignore_ascii_case("on"))
                                     .unwrap_or(false)
                             {
                                 self.bwu_declined_direct = true;
@@ -1424,6 +1488,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     &password,
                                     &gateway,
                                     port as u16,
+                                    (freq > 0).then_some(freq),
                                 )
                                 .await;
                             #[cfg(not(all(feature = "experimental", target_os = "linux")))]
@@ -1520,9 +1585,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         password: &str,
         gateway: &str,
         port: u16,
+        frequency: Option<i32>,
     ) -> Result<bool, anyhow::Error> {
         let guard = {
-            let join_fut = crate::hdl::join_wifi(ssid, password);
+            let join_fut = crate::hdl::join_wifi_hinted(ssid, password, frequency, Some(gateway));
             tokio::pin!(join_fut);
             let mut rx_open = true;
             loop {

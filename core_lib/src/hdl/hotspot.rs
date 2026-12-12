@@ -264,10 +264,40 @@ fn validate_join_credentials(ssid: &str, password: &str) -> Result<(), anyhow::E
     Ok(())
 }
 
+/// Maps a 2.4 GHz or 5 GHz center frequency (in MHz) to NetworkManager's
+/// `802-11-wireless.band` (`"bg"` or `"a"`) and channel number.
+/// Returns `None` for unknown or out-of-range frequencies so callers fall back
+/// to an unlocked scan.
+fn freq_to_band_channel(freq_mhz: i32) -> Option<(&'static str, u32)> {
+    if freq_mhz == 2484 {
+        return Some(("bg", 14));
+    }
+    if (2412..=2472).contains(&freq_mhz) && (freq_mhz - 2407) % 5 == 0 {
+        return Some(("bg", ((freq_mhz - 2407) / 5) as u32));
+    }
+    if (5160..=5885).contains(&freq_mhz) && (freq_mhz - 5000) % 5 == 0 {
+        return Some(("a", ((freq_mhz - 5000) / 5) as u32));
+    }
+    None
+}
+
 /// Joins a peer-hosted Wi-Fi network (the phone's Wi-Fi Direct group appears
 /// as a WPA2 AP) and waits for an address. Takes the Wi-Fi interface off its
 /// current network for the duration; the guard restores it on drop.
 pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
+    join_wifi_hinted(ssid, password, None, None).await
+}
+
+/// Like [`join_wifi`], but accepts optional `frequency` (MHz, 2.4 GHz or 5 GHz)
+/// and `gateway` hints from Android's `UPGRADE_PATH_AVAILABLE` offer to lock
+/// the first join attempt to the exact channel and skip DHCP on Android's
+/// fixed `192.168.49.1/24` Wi-Fi Direct subnet.
+pub async fn join_wifi_hinted(
+    ssid: &str,
+    password: &str,
+    frequency: Option<i32>,
+    gateway: Option<&str>,
+) -> Result<JoinGuard, anyhow::Error> {
     validate_join_credentials(ssid, password)?;
     let wifi_guard = acquire_wifi_lock().await?;
     let started = tokio::time::Instant::now();
@@ -279,12 +309,15 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
         prior,
         _lock: wifi_guard,
     };
+    let band_chan = frequency.and_then(freq_to_band_channel);
+    let use_static_p2p_ip = gateway == Some("192.168.49.1");
 
     // NetworkManager's iwd backend refuses hidden=yes AP spoofing once the real
     // broadcast beacon lands ("IWD agent request for a wrong network object"),
     // and only activates non-hidden profiles after the SSID appears in scan
     // results. Under wpa_supplicant, hidden=yes sets scan_ssid=1 for a direct
-    // probe without waiting 10+ seconds on NetworkManager's rescan rate limit.
+    // probe; when we already know the exact 2.4/5 GHz channel, skip the 800ms
+    // pre-connect scan sleep and probe that single channel immediately.
     let mut found = if wifi_list_contains(&ifname, ssid).await {
         true
     } else {
@@ -292,12 +325,16 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
             info!("Join: '{ssid}' not in cached scan; disconnecting {ifname} to scan");
             let _ = nmcli(&["device", "disconnect", &ifname]).await;
         }
-        let scan_budget = if use_iwd {
-            Duration::from_secs(16)
+        if !use_iwd && band_chan.is_some() {
+            false
         } else {
-            Duration::from_millis(800)
-        };
-        scan_for_ssid(&ifname, ssid, scan_budget, use_iwd).await
+            let scan_budget = if use_iwd {
+                Duration::from_secs(16)
+            } else {
+                Duration::from_millis(800)
+            };
+            scan_for_ssid(&ifname, ssid, scan_budget, use_iwd).await
+        }
     };
 
     if use_iwd && !found {
@@ -320,6 +357,7 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
             .ok()
             .filter(|u| !u.is_empty())
             .map(|u| format!("user:{u}"));
+        let chan_str = band_chan.map(|(_, ch)| ch.to_string());
         let mut add_args = vec![
             "connection",
             "add",
@@ -346,6 +384,27 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
             "ipv6.method",
             "disabled",
         ];
+        if attempt == 1 {
+            if let (Some((band, _)), Some(ref ch)) = (band_chan, chan_str.as_ref()) {
+                add_args.push("802-11-wireless.band");
+                add_args.push(band);
+                add_args.push("802-11-wireless.channel");
+                add_args.push(ch.as_str());
+            }
+            if use_static_p2p_ip {
+                // Android Wi-Fi Direct Group Owner is fixed at 192.168.49.1/24;
+                // assigning a static client address skips the DHCP handshake on
+                // attempt 1 (attempt 2 falls back to DHCP if needed).
+                add_args.extend_from_slice(&[
+                    "ipv4.method",
+                    "manual",
+                    "ipv4.addresses",
+                    "192.168.49.250/24",
+                    "ipv4.never-default",
+                    "yes",
+                ]);
+            }
+        }
         if use_hidden {
             if let Some(ref perm) = user_perm {
                 // Non-default permissions stop nm-iwd-manager from mirroring a
@@ -725,7 +784,22 @@ pub async fn can_host_5ghz_ap() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_iwctl_scanning, unescape_nmcli_field, validate_join_credentials};
+    use super::{
+        freq_to_band_channel, parse_iwctl_scanning, unescape_nmcli_field, validate_join_credentials,
+    };
+
+    #[test]
+    fn maps_24ghz_and_5ghz_frequencies_to_nm_band_channel() {
+        assert_eq!(freq_to_band_channel(2412), Some(("bg", 1)));
+        assert_eq!(freq_to_band_channel(2437), Some(("bg", 6)));
+        assert_eq!(freq_to_band_channel(2462), Some(("bg", 11)));
+        assert_eq!(freq_to_band_channel(2484), Some(("bg", 14)));
+        assert_eq!(freq_to_band_channel(5180), Some(("a", 36)));
+        assert_eq!(freq_to_band_channel(5745), Some(("a", 149)));
+        assert_eq!(freq_to_band_channel(5765), Some(("a", 153)));
+        assert_eq!(freq_to_band_channel(0), None);
+        assert_eq!(freq_to_band_channel(6115), None);
+    }
 
     #[test]
     fn unescapes_nmcli_terse_colons() {
