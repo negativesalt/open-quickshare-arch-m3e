@@ -57,16 +57,17 @@ jobs:
         working-directory: app/main
         run: pnpm install --frozen-lockfile || pnpm install
 
-      - name: Run Rust tests (core_lib + src-tauri)
-        run: |
-          cargo test --manifest-path core_lib/Cargo.toml
-          cargo test --manifest-path app/main/src-tauri/Cargo.toml
-
-      - name: Run frontend type-check & unit tests
+      - name: Run frontend type-check, unit tests & Vite build
         working-directory: app/main
         run: |
           pnpm ts-check
           pnpm vitest run tests/unit/scheme.test.ts
+          pnpm vite:build
+
+      - name: Run Rust tests (core_lib + src-tauri)
+        run: |
+          cargo test --manifest-path core_lib/Cargo.toml
+          cargo test --manifest-path app/main/src-tauri/Cargo.toml
 
       - name: Build Tauri Linux release binary (standalone, no bundle)
         working-directory: app/main
