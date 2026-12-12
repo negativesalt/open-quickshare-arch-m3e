@@ -182,7 +182,9 @@ impl TcpServer {
         let socket = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             TcpStream::connect(&si.addr),
-        ).await {
+        )
+        .await
+        {
             Ok(Ok(socket)) => socket,
             result => {
                 let err = match result {
@@ -333,16 +335,21 @@ impl TcpServer {
                     // The phone can advertise both methods. A working LE
                     // socket alone does not mean the app answered its setup.
                     // Try the advertised Classic service once before retrying LE.
-                    if let Some(mac) = target.bt_mac.filter(|mac| {
-                        target.psm.is_some() && tried_classic.insert(*mac)
-                    }) {
-                        info!("{INNER_NAME}: trying receiver's advertised Classic Bluetooth service");
+                    if let Some(mac) = target
+                        .bt_mac
+                        .filter(|mac| target.psm.is_some() && tried_classic.insert(*mac))
+                    {
+                        info!(
+                            "{INNER_NAME}: trying receiver's advertised Classic Bluetooth service"
+                        );
                         match tokio::time::timeout(Duration::from_secs(8), dial_rfcomm(mac)).await {
                             Ok(Ok(stream)) => {
                                 connected = Some((stream, target.rdi));
                                 break;
                             }
-                            Ok(Err(err)) => warn!("{INNER_NAME}: Classic Bluetooth unavailable: {err}"),
+                            Ok(Err(err)) => {
+                                warn!("{INNER_NAME}: Classic Bluetooth unavailable: {err}")
+                            }
                             Err(_) => warn!("{INNER_NAME}: Classic Bluetooth fallback timed out"),
                         }
                     }

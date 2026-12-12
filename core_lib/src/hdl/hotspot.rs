@@ -17,9 +17,7 @@ static WIFI_LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 /// Acquires exclusive ownership of the temporary Wi-Fi profile / connection on
 /// `wlan0` so overlapping transfers cannot abort each other's upgrades.
 async fn acquire_wifi_lock() -> Result<OwnedMutexGuard<()>, anyhow::Error> {
-    let lock = WIFI_LOCK
-        .get_or_init(|| Arc::new(Mutex::new(())))
-        .clone();
+    let lock = WIFI_LOCK.get_or_init(|| Arc::new(Mutex::new(()))).clone();
     tokio::time::timeout(Duration::from_secs(5), lock.lock_owned())
         .await
         .map_err(|_| anyhow::anyhow!("Wi-Fi interface is busy with another transfer"))
@@ -369,12 +367,18 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
                 break;
             }
             Ok(Err(e)) => {
-                warn!("Join: attempt {attempt} to activate '{ssid}' (found={found}, use_iwd={use_iwd}) failed after {:.1}s: {e}", started.elapsed().as_secs_f32());
+                warn!(
+                    "Join: attempt {attempt} to activate '{ssid}' (found={found}, use_iwd={use_iwd}) failed after {:.1}s: {e}",
+                    started.elapsed().as_secs_f32()
+                );
                 last_err = Some(e);
             }
             Err(_) => {
                 let timeout_err = anyhow::anyhow!("connection activation timed out after 10s");
-                warn!("Join: attempt {attempt} to activate '{ssid}' timed out after {:.1}s", started.elapsed().as_secs_f32());
+                warn!(
+                    "Join: attempt {attempt} to activate '{ssid}' timed out after {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
                 last_err = Some(timeout_err);
             }
         }
@@ -475,7 +479,9 @@ pub async fn start_hotspot(peer_supports_5ghz: bool) -> Result<HotspotGuard, any
     let fast = if !peer_supports_5ghz {
         Err(anyhow::anyhow!("peer did not report 5 GHz support"))
     } else if !wifi_caps().can_host_5ghz {
-        Err(anyhow::anyhow!("this radio cannot host on 5 GHz channel 36"))
+        Err(anyhow::anyhow!(
+            "this radio cannot host on 5 GHz channel 36"
+        ))
     } else {
         activate_fast_hotspot(&ifname, &ssid, &password).await
     };
@@ -667,10 +673,15 @@ pub fn wifi_caps() -> WifiCaps {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    let mut caps = WifiCaps { supports_5ghz: false, can_host_5ghz: false };
+    let mut caps = WifiCaps {
+        supports_5ghz: false,
+        can_host_5ghz: false,
+    };
     for line in out.lines() {
         let line = line.trim_start();
-        let Some(rest) = line.strip_prefix("* ") else { continue };
+        let Some(rest) = line.strip_prefix("* ") else {
+            continue;
+        };
         let Some(mhz) = rest
             .split_whitespace()
             .next()
@@ -732,8 +743,14 @@ mod tests {
 
     #[test]
     fn parses_iwctl_scanning_state() {
-        assert!(!parse_iwctl_scanning("\x1b[0m            Scanning              no\n"));
-        assert!(parse_iwctl_scanning("            Scanning              yes   \n"));
-        assert!(!parse_iwctl_scanning("            State                 disconnected\n"));
+        assert!(!parse_iwctl_scanning(
+            "\x1b[0m            Scanning              no\n"
+        ));
+        assert!(parse_iwctl_scanning(
+            "            Scanning              yes   \n"
+        ));
+        assert!(!parse_iwctl_scanning(
+            "            State                 disconnected\n"
+        ));
     }
 }

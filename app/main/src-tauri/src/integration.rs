@@ -127,15 +127,24 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn sync_thunar_uca(uca_path: &Path, enabled: bool, exe: Option<&Path>, icon: &Path) -> std::io::Result<()> {
+fn sync_thunar_uca(
+    uca_path: &Path,
+    enabled: bool,
+    exe: Option<&Path>,
+    icon: &Path,
+) -> std::io::Result<()> {
     let Ok(existing) = std::fs::read_to_string(uca_path) else {
         return Ok(());
     };
     let start_marker = format!("<!-- {MARKER} -->");
     let end_marker = format!("<!-- /{MARKER} -->");
-    let stripped = if let (Some(start), Some(end)) = (existing.find(&start_marker), existing.find(&end_marker)) {
+    let stripped = if let (Some(start), Some(end)) =
+        (existing.find(&start_marker), existing.find(&end_marker))
+    {
         let after_end = end + end_marker.len();
-        let after = existing[after_end..].strip_prefix('\n').unwrap_or(&existing[after_end..]);
+        let after = existing[after_end..]
+            .strip_prefix('\n')
+            .unwrap_or(&existing[after_end..]);
         format!("{}{}", &existing[..start], after)
     } else {
         existing.clone()

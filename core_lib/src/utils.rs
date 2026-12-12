@@ -252,7 +252,9 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
     let addrs = get_if_addrs().ok()?;
     let mut fallback: Option<[u8; 4]> = None;
     for ia in addrs {
-        if ia.name == "CloudflareWARP" || ia.name == "lo" { continue; }
+        if ia.name == "CloudflareWARP" || ia.name == "lo" {
+            continue;
+        }
         if let std::net::IpAddr::V4(v4) = ia.ip() {
             if v4.is_loopback() || v4.is_link_local() {
                 continue;
@@ -282,15 +284,21 @@ pub fn listen_ipv4_for(remote: [u8; 4]) -> Option<[u8; 4]> {
     let scope = crate::listen::listen_addrs();
     let remote = u32::from(Ipv4Addr::from(remote));
     addrs.into_iter().find_map(|interface| {
-        let IfAddr::V4(address) = interface.addr else { return None; };
-        if interface.name == "CloudflareWARP" || address.ip.is_loopback()
+        let IfAddr::V4(address) = interface.addr else {
+            return None;
+        };
+        if interface.name == "CloudflareWARP"
+            || address.ip.is_loopback()
             || address.ip.is_link_local()
-            || scope.as_ref().is_some_and(|addresses| !addresses.contains(&address.ip))
+            || scope
+                .as_ref()
+                .is_some_and(|addresses| !addresses.contains(&address.ip))
         {
             return None;
         }
         let mask = u32::from(address.netmask);
-        (mask != 0 && (u32::from(address.ip) & mask) == (remote & mask)).then(|| address.ip.octets())
+        (mask != 0 && (u32::from(address.ip) & mask) == (remote & mask))
+            .then(|| address.ip.octets())
     })
 }
 

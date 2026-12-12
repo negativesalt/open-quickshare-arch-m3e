@@ -173,11 +173,7 @@ impl MDnsDiscovery {
         }
         let _ = self.daemon.stop_browse(service_type);
         if let Ok(rx) = self.daemon.shutdown() {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                rx.recv_async(),
-            )
-            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv_async()).await;
         }
         Ok(())
     }
@@ -192,9 +188,15 @@ mod tests {
         let fullname = "test-lan._FC9F5ED42C8A._tcp.local.".to_string();
         {
             let mut live = LIVE_LAN_ENDPOINTS.write().unwrap();
-            live.insert(fullname.clone(), ("ZilchTest".into(), "192.168.1.42:43563".into()));
+            live.insert(
+                fullname.clone(),
+                ("ZilchTest".into(), "192.168.1.42:43563".into()),
+            );
         }
-        assert_eq!(live_lan_endpoint("ZilchTest").as_deref(), Some("192.168.1.42:43563"));
+        assert_eq!(
+            live_lan_endpoint("ZilchTest").as_deref(),
+            Some("192.168.1.42:43563")
+        );
         {
             let mut live = LIVE_LAN_ENDPOINTS.write().unwrap();
             live.remove(&fullname);

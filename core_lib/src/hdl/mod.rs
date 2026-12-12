@@ -120,14 +120,20 @@ pub struct InnerState {
 
 impl InnerState {
     pub(crate) fn file_state(&self, id: i64) -> Option<FileState> {
-        self.transfer_metadata.as_ref()?.file_states.iter()
-            .find(|file| file.id == id).map(|file| file.state)
+        self.transfer_metadata
+            .as_ref()?
+            .file_states
+            .iter()
+            .find(|file| file.id == id)
+            .map(|file| file.state)
     }
 
     pub(crate) fn set_file_state(&mut self, id: i64, state: FileState) {
-        if let Some(file) = self.transfer_metadata.as_mut().and_then(|metadata| {
-            metadata.file_states.iter_mut().find(|file| file.id == id)
-        }) {
+        if let Some(file) = self
+            .transfer_metadata
+            .as_mut()
+            .and_then(|metadata| metadata.file_states.iter_mut().find(|file| file.id == id))
+        {
             file.state = state;
         }
     }
@@ -137,7 +143,9 @@ impl InnerState {
         self.set_file_state(id, FileState::Cancelled);
         if let Some(metadata) = self.transfer_metadata.as_mut() {
             metadata.total_bytes = metadata.total_bytes.saturating_sub(file.total_size as u64);
-            metadata.ack_bytes = metadata.ack_bytes.saturating_sub(file.bytes_transferred as u64);
+            metadata.ack_bytes = metadata
+                .ack_bytes
+                .saturating_sub(file.bytes_transferred as u64);
         }
         self.payload_chunk_counts.remove(&id);
         Some(file)
@@ -145,7 +153,11 @@ impl InnerState {
 
     pub(crate) fn file_result(&self) -> TransferState {
         if self.transfer_metadata.as_ref().is_some_and(|metadata| {
-            !metadata.file_states.is_empty() && metadata.file_states.iter().all(|file| file.state == FileState::Cancelled)
+            !metadata.file_states.is_empty()
+                && metadata
+                    .file_states
+                    .iter()
+                    .all(|file| file.state == FileState::Cancelled)
         }) {
             TransferState::Cancelled
         } else {
@@ -154,9 +166,13 @@ impl InnerState {
     }
 }
 
-pub(crate) fn file_cancel_frame(file: &InternalFileInfo) -> crate::location_nearby_connections::OfflineFrame {
+pub(crate) fn file_cancel_frame(
+    file: &InternalFileInfo,
+) -> crate::location_nearby_connections::OfflineFrame {
     use crate::location_nearby_connections as wire;
-    use wire::payload_transfer_frame::{ControlMessage, PacketType, PayloadHeader, control_message, payload_header};
+    use wire::payload_transfer_frame::{
+        ControlMessage, PacketType, PayloadHeader, control_message, payload_header,
+    };
 
     wire::OfflineFrame {
         version: Some(wire::offline_frame::Version::V1.into()),

@@ -90,7 +90,8 @@ async fn run() -> Result<(), anyhow::Error> {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
-        .invoke_handler(tauri::generate_handler![scheme::get_wallpaper_scheme, 
+        .invoke_handler(tauri::generate_handler![
+            scheme::get_wallpaper_scheme,
             cmds::change_download_path,
             cmds::change_visibility,
             cmds::copy_text,
@@ -300,7 +301,12 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                         send_request_notification(name, info.id.clone(), &capp_handle);
                     } else if matches!(
                         FrontChannelMessage::lib_state(&info),
-                        Some(TransferState::Finished | TransferState::Rejected | TransferState::Cancelled | TransferState::Disconnected)
+                        Some(
+                            TransferState::Finished
+                                | TransferState::Rejected
+                                | TransferState::Cancelled
+                                | TransferState::Disconnected
+                        )
                     ) {
                         consent_notified.remove(&info.id);
                     }

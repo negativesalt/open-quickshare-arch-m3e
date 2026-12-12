@@ -68,9 +68,21 @@ impl FrontMeta {
     fn from_lib(md: TransferMetadata) -> Self {
         let (files, text_description, text_payload, text_type) = match &md.payload {
             Some(TransferPayload::Files(paths)) => (
-                Some(paths.iter().enumerate().filter(|(index, _)| {
-                    md.file_states.get(*index).is_none_or(|file| file.state != FileState::Cancelled)
-                }).map(|(_, path)| path.clone()).collect()), None, None, None
+                Some(
+                    paths
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| {
+                            md.file_states
+                                .get(*index)
+                                .is_none_or(|file| file.state != FileState::Cancelled)
+                        })
+                        .map(|(_, path)| path.clone())
+                        .collect(),
+                ),
+                None,
+                None,
+                None,
             ),
             Some(TransferPayload::Text(t)) => (
                 None,
@@ -96,11 +108,15 @@ impl FrontMeta {
             }),
             pin_code: md.pin_code,
             files,
-            file_states: md.file_states.into_iter().map(|file| FrontFile {
-                id: file.id.to_string(),
-                name: file.name,
-                state: file.state,
-            }).collect(),
+            file_states: md
+                .file_states
+                .into_iter()
+                .map(|file| FrontFile {
+                    id: file.id.to_string(),
+                    name: file.name,
+                    state: file.state,
+                })
+                .collect(),
             text_description,
             text_payload,
             text_type,
@@ -180,8 +196,10 @@ pub fn to_lib_message(fm: FrontChannelMessage) -> Result<ChannelMessage, String>
         Some(ChannelAction::RejectTransfer) => TransferAction::ConsentDecline,
         Some(ChannelAction::CancelTransfer) => TransferAction::TransferCancel,
         Some(ChannelAction::CancelFile) => TransferAction::FileCancel(
-            fm.payload_id.as_deref().and_then(|id| id.parse().ok())
-                .ok_or_else(|| "Invalid file payload ID".to_owned())?
+            fm.payload_id
+                .as_deref()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| "Invalid file payload ID".to_owned())?,
         ),
         None => return Err("Missing transfer action".to_owned()),
     };

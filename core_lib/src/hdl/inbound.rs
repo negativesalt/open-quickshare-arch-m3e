@@ -19,7 +19,10 @@ use tokio::sync::broadcast::{Receiver, Sender};
 use super::{InnerState, TransferState, file_cancel_frame};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::hdl::TextPayloadInfo;
-use crate::hdl::info::{FileState, InternalFileInfo, TransferFile, TransferMetadata, TransferPayload, TransferPayloadKind};
+use crate::hdl::info::{
+    FileState, InternalFileInfo, TransferFile, TransferMetadata, TransferPayload,
+    TransferPayloadKind,
+};
 use crate::location_nearby_connections::payload_transfer_frame::{
     PacketType, PayloadChunk, PayloadHeader, control_message, payload_header,
 };
@@ -95,7 +98,11 @@ fn dest_file_name(name: &str, mime_type: &str) -> String {
 fn create_receive_file(path: &std::path::Path) -> std::io::Result<(PathBuf, File)> {
     let mut destination = path.to_path_buf();
     for suffix in 1.. {
-        match File::options().write(true).create_new(true).open(&destination) {
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+        {
             Ok(file) => return Ok((destination, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let mut filename = path.file_stem().unwrap_or_default().to_os_string();
@@ -113,9 +120,13 @@ fn create_receive_file(path: &std::path::Path) -> std::io::Result<(PathBuf, File
 }
 
 fn remove_incomplete_file(file: &InternalFileInfo) {
-    let (Some(opened), Ok(on_disk)) = (&file.file, std::fs::symlink_metadata(&file.file_url)) else { return; };
+    let (Some(opened), Ok(on_disk)) = (&file.file, std::fs::symlink_metadata(&file.file_url))
+    else {
+        return;
+    };
     if let Ok(original) = opened.metadata()
-        && original.dev() == on_disk.dev() && original.ino() == on_disk.ino()
+        && original.dev() == on_disk.dev()
+        && original.ino() == on_disk.ino()
         && let Err(error) = std::fs::remove_file(&file.file_url)
     {
         warn!("Could not remove an incomplete received file: {error}");
@@ -344,7 +355,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     /// comes back a few seconds after it leaves the share-sheet scan.
     pub(super) fn schedule_bwu_retry(&mut self) {
         const DELAYS: [u64; 3] = [6, 15, 30];
-        let Some(delay) = DELAYS.get(self.bwu_attempts as usize).filter(|_| self.bwu_tcp_port.is_some()) else {
+        let Some(delay) = DELAYS
+            .get(self.bwu_attempts as usize)
+            .filter(|_| self.bwu_tcp_port.is_some())
+        else {
             // Out of retries: let do_bwu cancel shortly.
             self.bwu_gave_up = true;
             self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
@@ -541,21 +555,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         if message.id != self.state.id {
             return Ok(());
         }
-        let channel::Message::Lib { action } = message.msg else { return Ok(()); };
+        let channel::Message::Lib { action } = message.msg else {
+            return Ok(());
+        };
         match action {
             TransferAction::ConsentAccept => self.accept_transfer().await,
-            TransferAction::ConsentDecline if self.state.state == TransferState::WaitingForUserConsent => {
-                self.update_state(|state| state.state = TransferState::Rejected, true).await;
+            TransferAction::ConsentDecline
+                if self.state.state == TransferState::WaitingForUserConsent =>
+            {
+                self.update_state(|state| state.state = TransferState::Rejected, true)
+                    .await;
                 let _ = tokio::time::timeout(
                     Duration::from_millis(300),
-                    self.reject_transfer(Some(sharing_nearby::connection_response_frame::Status::Reject)),
+                    self.reject_transfer(Some(
+                        sharing_nearby::connection_response_frame::Status::Reject,
+                    )),
                 )
                 .await;
                 self.drop_wifi_guards();
                 Err(anyhow!(crate::errors::AppError::NotAnError))
             }
             TransferAction::TransferCancel => {
-                self.update_state(|state| state.state = TransferState::Cancelled, true).await;
+                self.update_state(|state| state.state = TransferState::Cancelled, true)
+                    .await;
                 self.cancel_and_disconnect().await;
                 Err(anyhow!(crate::errors::AppError::NotAnError))
             }
@@ -598,9 +620,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     async fn cancel_inbound_file(&mut self, id: i64, notify_peer: bool) -> anyhow::Result<()> {
-        let Some(file) = self.state.cancel_file(id) else { return Ok(()); };
+        let Some(file) = self.state.cancel_file(id) else {
+            return Ok(());
+        };
         remove_incomplete_file(&file);
-        if let Some(paths) = self.state.transfer_metadata.as_mut().and_then(|meta| meta.saved_paths.as_mut()) {
+        if let Some(paths) = self
+            .state
+            .transfer_metadata
+            .as_mut()
+            .and_then(|meta| meta.saved_paths.as_mut())
+        {
             paths.retain(|path| std::path::Path::new(path) != file.file_url);
         }
         if notify_peer {
@@ -611,8 +640,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
     /// Close the UI card when an inbound Bluetooth session disappears unexpectedly.
     pub async fn report_transport_closed(&mut self) {
-        if !matches!(self.state.state, TransferState::Initial | TransferState::Finished | TransferState::Rejected | TransferState::Cancelled | TransferState::Disconnected) {
-            self.update_state(|state| state.state = TransferState::Disconnected, true).await;
+        if !matches!(
+            self.state.state,
+            TransferState::Initial
+                | TransferState::Finished
+                | TransferState::Rejected
+                | TransferState::Cancelled
+                | TransferState::Disconnected
+        ) {
+            self.update_state(|state| state.state = TransferState::Disconnected, true)
+                .await;
         }
     }
 
@@ -744,7 +781,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     || r.support_wifi_hotspot_host == Some(true)
             })
             .unwrap_or(false);
-        info!("BWU: sender supports hosting={}, 5 GHz={}", self.peer_can_host_wifi, self.peer_supports_5ghz);
+        info!(
+            "BWU: sender supports hosting={}, 5 GHz={}",
+            self.peer_can_host_wifi, self.peer_supports_5ghz
+        );
         self.remote_ip = connection_request
             .medium_metadata
             .as_ref()
@@ -1048,9 +1088,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     .ok_or_else(|| anyhow!("Missing required fields"))?;
                 if payload_transfer.packet_type() != PacketType::Data {
                     if header.r#type() == payload_header::PayloadType::File
-                        && payload_transfer.control_message.as_ref().is_some_and(|ctrl| {
-                            ctrl.event() == control_message::EventType::PayloadCanceled
-                        })
+                        && payload_transfer
+                            .control_message
+                            .as_ref()
+                            .is_some_and(|ctrl| {
+                                ctrl.event() == control_message::EventType::PayloadCanceled
+                            })
                     {
                         return self.cancel_inbound_file(header.id(), false).await;
                     }
@@ -1300,7 +1343,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             )
                             .await;
                         } else if (chunk.flags() & 1) == 1 {
-                            anyhow::ensure!(current_offset == file_internal.total_size, "File ended before all bytes arrived");
+                            anyhow::ensure!(
+                                current_offset == file_internal.total_size,
+                                "File ended before all bytes arrived"
+                            );
                             self.state.transferred_files.remove(&payload_id);
                             self.state.payload_chunk_counts.remove(&payload_id);
                             self.state.set_file_state(payload_id, FileState::Complete);
@@ -1536,21 +1582,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
-                let basename = std::path::Path::new(file.name()).file_name()
+                let basename = std::path::Path::new(file.name())
+                    .file_name()
                     .ok_or_else(|| anyhow!("Received a file without a name"))?;
                 let resolved_name = dest_file_name(&basename.to_string_lossy(), file.mime_type());
                 let id = file.payload_id();
-                anyhow::ensure!(file.size() >= 0 && !self.state.transferred_files.contains_key(&id), "Invalid file metadata");
-                total_bytes = total_bytes.checked_add(file.size() as u64)
+                anyhow::ensure!(
+                    file.size() >= 0 && !self.state.transferred_files.contains_key(&id),
+                    "Invalid file metadata"
+                );
+                total_bytes = total_bytes
+                    .checked_add(file.size() as u64)
                     .ok_or_else(|| anyhow!("Incoming file size exceeds the supported total"))?;
-                self.state.transferred_files.insert(id, InternalFileInfo {
-                    payload_id: id,
-                    file_url: get_download_dir().join(&resolved_name),
-                    bytes_transferred: 0,
-                    total_size: file.size(),
-                    file: None,
+                self.state.transferred_files.insert(
+                    id,
+                    InternalFileInfo {
+                        payload_id: id,
+                        file_url: get_download_dir().join(&resolved_name),
+                        bytes_transferred: 0,
+                        total_size: file.size(),
+                        file: None,
+                    },
+                );
+                file_states.push(TransferFile {
+                    id,
+                    name: resolved_name.clone(),
+                    state: FileState::Pending,
                 });
-                file_states.push(TransferFile { id, name: resolved_name.clone(), state: FileState::Pending });
                 files_name.push(resolved_name);
             }
 
@@ -2167,8 +2225,11 @@ impl InboundRequest<crate::hdl::MigratableStream> {
 
         // Wi-Fi only: stop instead of receiving file data over Bluetooth.
         if self.bwu_gave_up {
-            warn!("BWU: Wi-Fi connection with the sender could not be set up; cancelling (Bluetooth is not used for file data)");
-            self.update_state(|e| e.state = TransferState::Cancelled, true).await;
+            warn!(
+                "BWU: Wi-Fi connection with the sender could not be set up; cancelling (Bluetooth is not used for file data)"
+            );
+            self.update_state(|e| e.state = TransferState::Cancelled, true)
+                .await;
             self.cancel_and_disconnect().await;
             return Err(anyhow!(crate::errors::AppError::NotAnError));
         }
@@ -2294,7 +2355,8 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         };
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp)).await??;
+        let intro =
+            tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp)).await??;
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU: TCP intro frame type={:?}",
@@ -2604,9 +2666,19 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 return Ok(false);
             }
         };
-        let listener = match tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await {
+        let listener = match tokio::net::TcpListener::bind((
+            guard.gateway,
+            crate::hdl::HOTSPOT_TCP_PORT,
+        ))
+        .await
+        {
             Ok(l) => l,
-            Err(_) => match tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT + 1)).await {
+            Err(_) => match tokio::net::TcpListener::bind((
+                guard.gateway,
+                crate::hdl::HOTSPOT_TCP_PORT + 1,
+            ))
+            .await
+            {
                 Ok(l) => l,
                 Err(e) => {
                     warn!("BWU: couldn't bind hotspot listener ({e}); trying role switch");
@@ -2684,7 +2756,8 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         };
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp)).await??;
+        let intro =
+            tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp)).await??;
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU: hotspot intro frame type={:?}",
@@ -2848,7 +2921,8 @@ mod file_cancellation_tests {
 
     #[tokio::test]
     async fn cancel_removes_only_its_partial_file_and_keeps_receiving() -> anyhow::Result<()> {
-        let directory = std::env::temp_dir().join(format!("qs-cancel-test-{}", rand::random::<u64>()));
+        let directory =
+            std::env::temp_dir().join(format!("qs-cancel-test-{}", rand::random::<u64>()));
         std::fs::create_dir(&directory)?;
         let result: anyhow::Result<()> = async {
             let original = directory.join("photo.txt");
@@ -2860,21 +2934,54 @@ mod file_cancellation_tests {
             let mut transfer = InboundRequest::new(socket, "receive".into(), sender);
             transfer.plaintext_channel = true;
             transfer.state.state = TransferState::ReceivingFiles;
-            transfer.state.transferred_files.insert(1, InternalFileInfo {
-                payload_id: 1, file_url: partial.clone(), bytes_transferred: 3, total_size: 8, file: Some(handle),
-            });
+            transfer.state.transferred_files.insert(
+                1,
+                InternalFileInfo {
+                    payload_id: 1,
+                    file_url: partial.clone(),
+                    bytes_transferred: 3,
+                    total_size: 8,
+                    file: Some(handle),
+                },
+            );
             let (other, output) = create_receive_file(&directory.join("other.txt"))?;
-            transfer.state.transferred_files.insert(2, InternalFileInfo {
-                payload_id: 2, file_url: other.clone(), bytes_transferred: 0, total_size: 4, file: Some(output),
-            });
+            transfer.state.transferred_files.insert(
+                2,
+                InternalFileInfo {
+                    payload_id: 2,
+                    file_url: other.clone(),
+                    bytes_transferred: 0,
+                    total_size: 4,
+                    file: Some(output),
+                },
+            );
             transfer.state.transfer_metadata = Some(TransferMetadata {
-                id: "receive".into(), source: None, pin_code: None, payload_kind: TransferPayloadKind::Files,
-                payload_preview: None, payload: Some(TransferPayload::Files(vec!["photo.txt".into(), "other.txt".into()])),
-                destination: None, saved_paths: Some(vec![partial.to_string_lossy().into_owned()]), skipped_empty_files: 0,
+                id: "receive".into(),
+                source: None,
+                pin_code: None,
+                payload_kind: TransferPayloadKind::Files,
+                payload_preview: None,
+                payload: Some(TransferPayload::Files(vec![
+                    "photo.txt".into(),
+                    "other.txt".into(),
+                ])),
+                destination: None,
+                saved_paths: Some(vec![partial.to_string_lossy().into_owned()]),
+                skipped_empty_files: 0,
                 file_states: vec![
-                    TransferFile { id: 1, name: "photo.txt".into(), state: FileState::Pending },
-                    TransferFile { id: 2, name: "other.txt".into(), state: FileState::Pending },
-                ], total_bytes: 12, ack_bytes: 3,
+                    TransferFile {
+                        id: 1,
+                        name: "photo.txt".into(),
+                        state: FileState::Pending,
+                    },
+                    TransferFile {
+                        id: 2,
+                        name: "other.txt".into(),
+                        state: FileState::Pending,
+                    },
+                ],
+                total_bytes: 12,
+                ack_bytes: 3,
             });
             transfer.cancel_inbound_file(1, true).await?;
             assert!(!partial.exists());
@@ -2885,32 +2992,61 @@ mod file_cancellation_tests {
             let metadata = transfer.state.transfer_metadata.as_ref().unwrap();
             assert_eq!((metadata.total_bytes, metadata.ack_bytes), (4, 0));
             let mut buffer = Vec::new();
-            let cancel = OfflineFrame::decode(read_frame_resumable(&mut peer, &mut buffer).await?.as_slice())?;
+            let cancel = OfflineFrame::decode(
+                read_frame_resumable(&mut peer, &mut buffer)
+                    .await?
+                    .as_slice(),
+            )?;
             let payload = cancel.v1.unwrap().payload_transfer.unwrap();
             assert_eq!(payload.packet_type(), PacketType::Control);
             assert_eq!(payload.payload_header.unwrap().id(), 1);
-            assert_eq!(payload.control_message.unwrap().event(), control_message::EventType::PayloadCanceled);
+            assert_eq!(
+                payload.control_message.unwrap().event(),
+                control_message::EventType::PayloadCanceled
+            );
             let packet = |id, offset, flags, body| OfflineFrame {
                 version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
                 v1: Some(location_nearby_connections::V1Frame {
-                    r#type: Some(location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into()),
+                    r#type: Some(
+                        location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                    ),
                     payload_transfer: Some(PayloadTransferFrame {
                         packet_type: Some(PacketType::Data.into()),
-                        payload_header: Some(PayloadHeader { id: Some(id), r#type: Some(payload_header::PayloadType::File.into()), ..Default::default() }),
-                        payload_chunk: Some(PayloadChunk { offset: Some(offset), flags: Some(flags), body, ..Default::default() }),
+                        payload_header: Some(PayloadHeader {
+                            id: Some(id),
+                            r#type: Some(payload_header::PayloadType::File.into()),
+                            ..Default::default()
+                        }),
+                        payload_chunk: Some(PayloadChunk {
+                            offset: Some(offset),
+                            flags: Some(flags),
+                            body,
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
                 }),
             };
-            transfer.process_offline_frame(packet(1, 3, 0, Some(vec![0]))).await?;
-            transfer.process_offline_frame(packet(2, 0, 0, Some(b"kept".to_vec()))).await?;
-            let finished = transfer.process_offline_frame(packet(2, 4, 1, None)).await.unwrap_err();
-            assert!(matches!(finished.downcast_ref(), Some(crate::errors::AppError::NotAnError)));
+            transfer
+                .process_offline_frame(packet(1, 3, 0, Some(vec![0])))
+                .await?;
+            transfer
+                .process_offline_frame(packet(2, 0, 0, Some(b"kept".to_vec())))
+                .await?;
+            let finished = transfer
+                .process_offline_frame(packet(2, 4, 1, None))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                finished.downcast_ref(),
+                Some(crate::errors::AppError::NotAnError)
+            ));
             assert_eq!(transfer.state.state, TransferState::Finished);
             assert_eq!(std::fs::read(other)?, b"kept");
             Ok(())
-        }.await;
+        }
+        .await;
         std::fs::remove_dir_all(directory)?;
         result
     }

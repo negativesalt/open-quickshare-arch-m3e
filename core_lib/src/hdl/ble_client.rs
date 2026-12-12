@@ -870,7 +870,11 @@ mod tests {
             Some(Address::new([0x80, 0x07, 0x94, 0x1e, 0xfb, 0xa2]))
         );
         let target = adv
-            .into_target(Address::new([1, 2, 3, 4, 5, 6]), AddressType::LeRandom, true)
+            .into_target(
+                Address::new([1, 2, 3, 4, 5, 6]),
+                AddressType::LeRandom,
+                true,
+            )
             .expect("bt_mac without PSM should still yield a connectable target");
         assert_eq!(target.psm, None);
         assert!(target.bt_mac.is_some());
